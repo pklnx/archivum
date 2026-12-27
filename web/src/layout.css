@@ -2460,10 +2460,10 @@ select,
   }
   /* The API keys table scrolls sideways there, so its name column would
      shrink to a few letters. It keeps the longest word of the names whole, up
-     to the room beside the Revoke button at 320 px (7.5rem) and a little more
+     to the room beside the Revoke button at 320 px (7.25rem) and a little more
      on wider phones; only a longer word breaks (pklnx/archivum#292). */
   .api-key-table .profile-table__name {
-    max-inline-size: clamp(7.5rem, 100vw - 12.5rem, 10rem);
+    max-inline-size: clamp(7.25rem, 100vw - 12.75rem, 10rem);
     overflow-wrap: break-word;
   }
 }
