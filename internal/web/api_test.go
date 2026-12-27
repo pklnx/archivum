@@ -733,13 +733,25 @@ func (f *apiFixture) cssHTML(name string, images bool) (string, string, map[stri
 // entry records images_refused: "svg", and the JSON says so in advance.
 func TestMessageHTMLCSS(t *testing.T) {
 	f := newAPIFixture(t)
+	deepOpen, deepClose := strings.Repeat("<div>", 600), strings.Repeat("</div>", 600)
+	deepPlain := deepOpen + `<img src="https://images.example/i.png">` + deepClose
+	deepCSSMail := deepOpen + `<p style="background:url(https://images.example/deep.png)">x</p><img src="https://images.example/i.png">` + deepClose
+	deepCSSServed := deepOpen + `<p style="background:url(data:,https://images.example/deep.png)">x</p><img src="https://images.example/i.png">` + deepClose
+	attrs1000 := tagWithNAttrs(1000, true) + `<img src="https://images.example/i.png">`
+
 	f.addMessage("alice", "INBOX", "css", htmlMail("css", cssHTMLMail), 10)
 	f.addMessage("alice", "INBOX", "css svg", htmlMail("css-svg", cssMail), 11)
+	f.addMessage("alice", "INBOX", "too deep", htmlMail("too-deep", deepPlain), 12)
+	f.addMessage("alice", "INBOX", "too deep css", htmlMail("too-deep-css", deepCSSMail), 13)
+	f.addMessage("alice", "INBOX", "1000 attrs", htmlMail("attrs-1000", attrs1000), 14)
 	for _, c := range []struct {
 		name, served, img, refused string
 	}{
 		{"css", cssHTMLServed, "data: https: http:", ""},
 		{"css svg", cssServed, "data:", "svg"},
+		{"too deep", deepPlain, "data: https: http:", ""},
+		{"too deep css", deepCSSServed, "data: https: http:", ""},
+		{"1000 attrs", attrs1000, "data: https: http:", ""},
 	} {
 		plain, img, d := f.cssHTML(c.name, false)
 		if want := htmlPreamble + c.served + "\r\n"; plain != want {
@@ -795,18 +807,22 @@ func (f *apiFixture) remoteImagesRefused(name string) bool {
 }
 
 // A mail with inline SVG or MathML gets no remote image with images=1,
-// whatever its CSS: x/net/html can build a different tree than the browser
-// there, so the parse check alone could miss CSS the browser applies. The
-// two parser divergences found in review (a <template> in an
-// integration point, a duplicate attribute with the value "/") are served
-// with CSS that the check does not see, and are refused all the same, as is
-// every SVG and MathML <style> survivor. A mail without SVG or MathML that
-// x/net/html cannot parse is refused by the CSS check ("css"). Each case is
-// refused on its own, and the bytes are the same as without images=1.
+// whatever its CSS: the server and the browser can read foreign content
+// differently, so foreignContent refuses those mails first ("svg" or "math").
+// A mail without SVG or MathML is refused by cssCouldFetch ("css") when a
+// raw text element holds markup or an unfinished comment, when a tag has more
+// than maxCheckedAttrs attributes, or when CSS could still load something.
+// Each case is refused on its own, and the bytes are the same as without
+// images=1.
 func TestMessageHTMLCSSRefused(t *testing.T) {
 	f := newAPIFixture(t)
 	uid := uint32(10)
-	cases := map[string]string{"too deep": strings.Repeat("<div>", 600) + "x"}
+	cases := map[string]string{
+		"frameset title":     `<frameset><title></frameset><p style="mask:url(https://images.example/m.png)">x</p></title>`,
+		"template col title": `<template><col><title></template><p style="mask:url(https://images.example/m.png)">x</p></title>`,
+		"unfinished comment": `<title><!--</title><b title="-->"><p style="mask:url(https://images.example/m.png)">x</p>`,
+		"1001 attrs":         tagWithNAttrs(1001, true) + `<img src="https://images.example/i.png">`,
+	}
 	for name, body := range cssSVGStyleSurvivors {
 		cases[name] = body
 	}

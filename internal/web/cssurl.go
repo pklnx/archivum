@@ -6,7 +6,7 @@ import (
 	"golang.org/x/net/html"
 )
 
-// This file is the CSS tokenizer that neutralizeCSS and cssFetchSurvivors
+// This file is the CSS tokenizer that neutralizeCSS and cssCouldFetch
 // share (neutralizecss.go). It follows CSS Syntax Level 3, section 3.3
 // (preprocessing the input stream) and section 4 (tokenization), and reports
 // the two places where CSS can make the browser request a URL:
@@ -153,7 +153,7 @@ func (d *cssDecoder) next(prevBare *bool) (cssPoint, bool) {
 // reference to two code points), the length n of its source and whether it
 // ends in ";". n is 0 if s does not start with a reference that decodes;
 // the "&" is then a literal character. It matches x/net/html's attribute
-// unescaping, which the parse check relies on.
+// unescaping, which cssCouldFetch relies on.
 func decodeAttrRef(s string) (r1, r2 rune, n int, semi bool) {
 	if len(s) < 2 {
 		return 0, 0, 0, false

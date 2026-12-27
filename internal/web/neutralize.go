@@ -136,10 +136,37 @@ const neutralizePrefix = "data-"
 // the browser tokenizes. A CR counts as white space, as after the input
 // stream's newline normalization.
 func neutralizeHTML(doc string, hosts appHosts) string {
+	return insertInto(doc, func(insert func(at int, text string)) {
+		scanAttrNames(doc, hosts, func(at int) { insert(at, neutralizePrefix) })
+	})
+}
+
+// insertInto returns doc with the texts that scan inserts, in order. scan
+// runs twice, first to measure: the result is allocated once, and no list of
+// the insertions is kept, which could take many times the size of doc. A doc
+// without insertions is returned as is.
+func insertInto(doc string, scan func(insert func(at int, text string))) string {
+	n := 0
+	scan(func(_ int, text string) { n += len(text) })
+	if n == 0 {
+		return doc
+	}
+	var b strings.Builder
+	b.Grow(len(doc) + n)
+	last := 0
+	scan(func(at int, text string) {
+		b.WriteString(doc[last:at])
+		b.WriteString(text)
+		last = at
+	})
+	b.WriteString(doc[last:])
+	return b.String()
+}
+
+// scanAttrNames calls rename for every attribute name of doc that
+// neutralizeHTML renames, in order.
+func scanAttrNames(doc string, hosts appHosts, rename func(at int)) {
 	var (
-		b       strings.Builder
-		changed bool // b holds output
-		last    int  // doc[:last] is written to b
 		active  [len(neutralizeRules)]attrStates
 		pending [len(neutralizeRules)]int // where a candidate's state machine starts, or -1
 		anyTag  attrStates                // the candidates of any tag
@@ -188,13 +215,7 @@ func neutralizeHTML(doc string, hosts appHosts) string {
 			}
 		}
 		if insert {
-			if !changed {
-				b.Grow(len(doc) + 64)
-				changed = true
-			}
-			b.WriteString(doc[last:i])
-			b.WriteString(neutralizePrefix)
-			last = i
+			rename(i)
 		}
 		if c == '<' {
 			for r, ru := range neutralizeRules {
@@ -210,11 +231,6 @@ func neutralizeHTML(doc string, hosts appHosts) string {
 			}
 		}
 	}
-	if !changed {
-		return doc
-	}
-	b.WriteString(doc[last:])
-	return b.String()
 }
 
 // linkNameRenamed reports whether the attribute name starting at doc[i] is
