@@ -83,9 +83,10 @@ export function fromWebKitStyleRefusal(text: string): boolean {
 // after that colon, which it takes for the space of "Name: message". The
 // stack is the whole line followed by the frames, or empty when WebKit gave
 // the line no stack trace: a line logged from a network callback, with no
-// script running, such as an access-control failure of a fetch (#552). The
-// colon is then often the one in "http:", so the message alone is half the
-// line, and an empty stack is no text at all.
+// script running, such as an access-control failure of a fetch (#552; a
+// console error since Playwright 1.66's WebKit, build 2405). The colon is
+// then often the one in "http:", so the message alone is half the line, and
+// an empty stack is no text at all.
 
 /** Stands for the character Playwright's WebKit dropped from a page error without a stack (pageErrorText). */
 export const lostCharacter = "\uFFFD";
@@ -114,9 +115,11 @@ export function pageErrorText(error: { name: string; message: string; stack?: st
 // page error with the fetch's stack. No request is sent. The guards accept
 // it in WebKit only, for a same-origin /api/ URL, and only while a
 // main-frame document navigation of that page is in flight and then commits
-// (NavigationRefusals). Playwright splits the line at its first colon, the
-// one in "http:", into the error's name and message, so the whole line is
-// only the first line of the stack.
+// (NavigationRefusals). Since build 2405 (Playwright 1.66) WebKit refuses the
+// fetch without logging the line, so no refusal needs the exception there; a
+// console error with the line is never accepted. Playwright splits the line
+// at its first colon, the one in "http:", into the error's name and message,
+// so the whole line is only the first line of the stack.
 
 /**
  * Whether the first line of a page error's stack is WebKit's refusal of a

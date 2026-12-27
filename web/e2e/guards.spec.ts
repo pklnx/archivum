@@ -400,12 +400,11 @@ base("a page error is reported by its whole line, a WebKit one without a stack t
   // With a stack: the stack, whose first line is the whole line.
   const stack = `${line}\n    at unknown (${origin}/assets/api.js:1:1)`;
   expect(pageErrorText({ ...splitLikeWebKitPageError(line), stack }, true)).toBe(stack);
-  // Without one (WebKit's access-control failure of a fetch): the line
+  // Without one (WebKit's access-control failure of a fetch up to Playwright 1.65): the line
   // rebuilt, the dropped "/" of "http://" marked, and a line that says so.
   const [first, note] = pageErrorText({ ...splitLikeWebKitPageError(line), stack: "" }, true).split("\n");
   expect(first).toBe(line.replace("http:/", `http:${lostCharacter}`));
   expect(note).toContain("WebKit gave no stack");
-  expect(`page error: ${first}`).toBe(accessDeniedFetchProblem("webkit", url));
   expect(pageErrorText({ ...splitLikeWebKitPageError("TypeError: null is not an object"), stack: "" }, true).split("\n")[0]).toBe(`TypeError:${lostCharacter}null is not an object`);
   // No colon, or a colon at the end: the message is the whole line.
   const loop = "ResizeObserver loop completed with undelivered notifications.";
@@ -418,8 +417,8 @@ base("a page error is reported by its whole line, a WebKit one without a stack t
 });
 
 // WebKit's refusal of a fetch that a document starts while its frame's
-// navigation is in flight (#552), as Playwright's WebKit reports it: the
-// whole line is the first line of the page error's stack.
+// navigation is in flight (#552), as Playwright's WebKit reported it up to
+// 1.65: the whole line is the first line of the page error's stack.
 const refusal = `Fetch API cannot load ${origin}/api/groups due to access control checks.`;
 
 base("WebKit's fetch refusal is matched exactly, for an /api/ URL of the page's origin only", () => {
@@ -571,18 +570,22 @@ async function navigationPage(page: Page) {
   };
 }
 
-// The regression test of #552: in WebKit, the guards accept the refusal of
-// a fetch that the old document starts while its reload is in flight. It
-// also checks the order of events the exception depends on. Without the
-// exception, the guards' teardown fails it on the page error.
+// The regression test of #552: a fetch that the old document starts while
+// its reload is in flight fails no test. WebKit refuses it: the fetch
+// rejects, no request is sent, and since build 2405 (Playwright 1.66)
+// nothing is logged. A page error would show in the order, and a console
+// error fails the guards' teardown.
 test("a fetch that WebKit refuses while a reload is in flight is no problem", async ({ page, context, browserName }) => {
   const doc = await navigationPage(page);
-  await page.evaluate(() => {
-    (window as Navigating).duringNavigation = () => void fetch("/api/groups").catch(() => undefined);
-  });
+  const rejected = "fetch rejected during the navigation";
+  await page.evaluate((text) => {
+    (window as Navigating).duringNavigation = () => void fetch("/api/groups").catch(() => console.log(text));
+  }, rejected);
   const order: string[] = [];
+  let sent = false;
   page.on("request", (r) => {
     if (r.isNavigationRequest() && r.frame() === page.mainFrame()) order.push("navigation request");
+    if (r.url() === `${origin}/api/groups`) sent = true;
   });
   page.on("framenavigated", (f) => {
     if (f === page.mainFrame()) order.push("framenavigated");
@@ -590,16 +593,16 @@ test("a fetch that WebKit refuses while a reload is in flight is no problem", as
   page.on("domcontentloaded", () => order.push("domcontentloaded"));
   context.on("weberror", () => order.push("page error"));
   const refused = refusesFetchDuringNavigation(browserName);
-  // Registered after the fixture's own listeners, so the fixture has seen
-  // the event when this resolves.
-  const fetched = refused ? context.waitForEvent("weberror").then((e) => e.error().stack?.split("\n")[0]) : page.waitForRequest(`${origin}/api/groups`).then((r) => r.url());
+  // The fetch's outcome while the reload is held: its rejection, or its request.
+  const fetched = refused ? context.waitForEvent("console", { predicate: (m) => m.text() === rejected }) : page.waitForRequest(`${origin}/api/groups`);
   const held = doc.holdNext();
   const reloaded = page.reload();
   const route = await held;
-  expect(await fetched).toBe(refused ? refusal : `${origin}/api/groups`);
+  await fetched;
   await doc.fulfill(route);
   await reloaded;
-  expect(order).toEqual(refused ? ["navigation request", "page error", "framenavigated", "domcontentloaded"] : ["navigation request", "framenavigated", "domcontentloaded"]);
+  expect(sent).toBe(!refused);
+  expect(order).toEqual(["navigation request", "framenavigated", "domcontentloaded"]);
 });
 
 /**
@@ -645,7 +648,7 @@ test("an access-control failure of a fetch, then a pushState navigation, still f
 // tell that page error from WebKit's own refusal and accept it (engine
 // fact), so the init script reports the uncaught exception as a console
 // error, which fails the test in both engines. The fetch is the trigger:
-// WebKit refuses it (and accepts that refusal); in Chromium the test answers
+// WebKit refuses it; in Chromium the test answers
 // it once the reload is held.
 test("WebKit's refusal text thrown by the page while a reload is in flight still fails the guards", async ({ page, context, guards, browserName }) => {
   const doc = await navigationPage(page);

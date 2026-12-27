@@ -118,7 +118,7 @@ it):
 ```sh
 cat > Dockerfile.dev <<'EOF'
 FROM golang:1.27.5-trixie AS go
-FROM mcr.microsoft.com/playwright:v1.65.2-noble
+FROM mcr.microsoft.com/playwright:v1.66.0-noble
 COPY --from=go /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH
 RUN apt-get update -qq && apt-get install -y -qq make && npm install -g pnpm@12.29.0
@@ -408,10 +408,12 @@ it still fails what it must:
   useful location, so the guards accept them by their words; on an app page
   the listener still reports each refusal.
 - WebKit refuses a fetch that a document starts while its frame has a
-  navigation to a new document in flight, and logs "Fetch API cannot load
-  … due to access control checks.", which Playwright's WebKit reports
-  as a page error (#552).
-  The guards hold that page error, by the first line of its stack and for a
+  navigation to a new document in flight. Up to Playwright 1.65 it logged
+  "Fetch API cannot load … due to access control checks." for it, which
+  Playwright's WebKit reported as a page error (#552); since 1.66 (build
+  2405) it logs nothing. For a real access-control failure WebKit logs the
+  same line, since 1.66 as a console error, which always fails the test.
+  The guards hold such a page error, by the first line of its stack and for a
   same-origin `/api/` URL only, while a main-frame document navigation of the
   page is in flight (its request seen, not yet committed), and accept it once
   that navigation commits a new document; otherwise, or if the navigation

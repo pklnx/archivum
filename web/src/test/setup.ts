@@ -1,4 +1,5 @@
-// Vitest setup: browser APIs that Carbon components use and jsdom lacks.
+// Vitest setup: browser APIs that Carbon components use and jsdom lacks, and
+// a fixed answer for media queries.
 // Tests that need a specific answer (theme.test.ts) stub them again. Tests
 // in the node environment (build/) have no window and need none of it.
 //
@@ -18,18 +19,20 @@ if (typeof window !== "undefined") {
       disconnect() {}
     };
   }
-  if (typeof window.matchMedia === "undefined") {
-    window.matchMedia = (query: string): MediaQueryList => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      addListener: () => {},
-      removeListener: () => {},
-      dispatchEvent: () => false,
-    });
-  }
+  // Always replaced: jsdom has matchMedia since 31.1 and answers it for its
+  // 1024 by 768 window, so the layout under test would follow jsdom's
+  // default. Every query answers false here, the narrow layout; a test of
+  // another one stubs its own.
+  window.matchMedia = (query: string): MediaQueryList => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  });
   // jsdom has no layout: every box is 0 by 0, so the hide() step of an
   // autoAlign popover (Carbon on floating-ui) counts its trigger as clipped
   // and sets visibility: hidden on the content. A tooltip that names its

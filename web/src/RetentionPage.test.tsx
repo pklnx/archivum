@@ -309,7 +309,7 @@ describe("loading states (#287)", () => {
     const release = holdBack("/api/retention/rules");
     render(<RetentionPage />);
     const status = expectLoading()!;
-    // Below 42rem (jsdom has no matching media query): the columns a phone shows.
+    // Below 42rem (no media query matches in the tests, test/setup.ts): the columns a phone shows.
     expect(skeletonHeaders(status)).toEqual([s.colRule, s.colPeriod, ""]);
     await release();
     await screen.findByText(what5);
@@ -626,7 +626,7 @@ describe("RetentionPage", () => {
       const button = filterButton();
       expect(button.getAttribute("aria-expanded")).toBe("false");
       expect(button.closest(".cds--table-toolbar")).toBeTruthy();
-      // jsdom has no matchMedia: the labeled shape, its text the accessible name (#122).
+      // No media query matches (test/setup.ts): the labeled shape, its text the accessible name (#122).
       expect(button.textContent).toContain(t.filters);
       expect(button.querySelector("svg")).toBeTruthy();
       expect(button.className).not.toContain("retention-toolbar__filter--set");
