@@ -2453,6 +2453,19 @@ select,
     padding-inline: 0.5rem;
     white-space: normal;
   }
+  /* The menu's button has its own padding too; the room goes to the names of
+     the rules and holds (pklnx/archivum#292). */
+  .retention-table .cds--data-table td.cds--table-column-menu {
+    padding-inline: 0;
+  }
+  /* The API keys table scrolls sideways there, so its name column would
+     shrink to a few letters. It keeps the longest word of the names whole, up
+     to the room beside the Revoke button at 320 px (7.5rem) and a little more
+     on wider phones; only a longer word breaks (pklnx/archivum#292). */
+  .api-key-table .profile-table__name {
+    max-inline-size: clamp(7.5rem, 100vw - 12.5rem, 10rem);
+    overflow-wrap: break-word;
+  }
 }
 
 /* A generated password, shown once. */
@@ -2744,6 +2757,13 @@ select,
 }
 .recovery-modal__codes {
   max-inline-size: 100%;
+}
+/* Its only button. Carbon gives a footer button half the width, where the
+   label took three lines on a phone and ran out of it (pklnx/archivum#292). */
+@media (max-width: 41.98rem) {
+  .recovery-modal .cds--modal-footer .cds--btn {
+    flex-basis: 100%;
+  }
 }
 
 /* Motion (#287). Carbon's precompiled CSS has no motion custom properties

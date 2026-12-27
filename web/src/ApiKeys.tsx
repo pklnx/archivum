@@ -131,7 +131,7 @@ export function ApiKeyTable({ keys, revoke }: { keys: ApiKey[]; revoke: (k: ApiK
   const { ask, modal } = useRevoke(revoke);
   return (
     <>
-      <TableContainer className="profile-table app-row-actions">
+      <TableContainer className="profile-table api-key-table app-row-actions">
         <Table aria-label={t.apiKeys} size="md">
           <TableHead>
             <TableRow>

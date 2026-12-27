@@ -250,6 +250,34 @@ export const menusOutOfReach = (table: Locator) =>
     });
   });
 
+/**
+ * How the text the browser draws in an element wraps (pklnx/archivum#292).
+ * A word is what stands between spaces, hyphens and slashes, where a line may
+ * end. `broken`: the words on more than one line; `outside`: by how many px a
+ * word leaves the element's cell.
+ */
+export const wordsIn = (el: Locator) =>
+  el.evaluate((root) => {
+    const cell = (root.closest("td, th") ?? root).getBoundingClientRect();
+    const words: string[] = [];
+    const broken: string[] = [];
+    let outside = 0;
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (!n.parentElement!.checkVisibility()) continue;
+      for (const word of n.textContent!.matchAll(/[^\s/-]+/g)) {
+        const range = document.createRange();
+        range.setStart(n, word.index);
+        range.setEnd(n, word.index + word[0].length);
+        const lines = [...range.getClientRects()];
+        words.push(word[0]);
+        if (new Set(lines.map((r) => Math.round(r.top))).size > 1) broken.push(word[0]);
+        outside = Math.max(outside, ...lines.map((r) => Math.max(cell.left - r.left, r.right - cell.right)));
+      }
+    }
+    return { words, broken, outside };
+  });
+
 /** The background of a row's last cell, and the one its row shows next to it. */
 export const menuCellColours = (row: Locator) =>
   row.evaluate((tr) => {
