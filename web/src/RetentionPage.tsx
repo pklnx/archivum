@@ -62,7 +62,7 @@ import { DangerModal } from "./DangerModal";
 import { day, fileSize } from "./format";
 import { t, translateWithId } from "./i18n";
 import { Loading, ViewFallback } from "./lazyView";
-import { GroupFilter, RunPage, RunStateTag } from "./RetentionRun";
+import { GroupFilter, PathText, RunPage, RunStateTag } from "./RetentionRun";
 import { retentionText } from "./retentionText";
 import { parseQuery } from "./searchSyntax";
 import { AppLink, DetailHeader, RowMenu, SummaryTiles, useMenuButtons, usePageFocus } from "./settingsParts";
@@ -461,7 +461,7 @@ export function RetentionPage() {
                         <TableSkeleton
                           columns={[
                             { header: s.colRule },
-                            { header: s.colPeriod },
+                            { header: s.colPeriod, wide: true },
                             { header: t.ruleNote, wide: true },
                             { header: s.created, wide: true },
                             { header: "" },
@@ -636,7 +636,7 @@ function EntryRow({
   lost,
   children,
 }: {
-  name: string;
+  name: ReactNode;
   href: string;
   open: () => void;
   more: ReactNode;
@@ -657,7 +657,8 @@ function EntryRow({
       <TableHeader scope="row">
         <span ref={nameBox}>
           <AppLink href={href} go={open} className="retention-table__name">
-            {name}
+            {/* One child: Carbon's link is a flex box, and each break of a path would be an item of its own. */}
+            <span>{name}</span>
           </AppLink>
         </span>
         <span className="retention-table__more app-narrow-only app-text-secondary app-text-small">{more}</span>
@@ -777,7 +778,7 @@ function RulesTable({
             <TableRow>
               <TableHeader>{s.colRule}</TableHeader>
               {withGroup && <TableHeader className="app-wide-only">{retentionText().colGroup}</TableHeader>}
-              <TableHeader>{s.colPeriod}</TableHeader>
+              <TableHeader className="app-wide-only">{s.colPeriod}</TableHeader>
               <TableHeader className="app-wide-only">{t.ruleNote}</TableHeader>
               <TableHeader className="app-wide-only">{s.created}</TableHeader>
               <TableHeader>
@@ -789,14 +790,18 @@ function RulesTable({
             {rules.map((r) => {
               const what = ruleWhat(r);
               const created = t.ruleCreated(r.createdBy, day(r.createdAt));
+              const period = `${t.ruleYearsCount(r.years)} · ${r.timeZone}`;
               return (
                 <EntryRow
                   key={r.id}
-                  name={what}
+                  name={<PathText text={what} />}
                   href={hrefOf({ id: String(r.id) })}
                   open={() => open(r.id)}
                   more={
                     <>
+                      <span className="app-break-words">
+                        <PathText text={period} />
+                      </span>
                       {r.note && <span className="app-break-words">{r.note}</span>}
                       <span>{created}</span>
                     </>
@@ -809,9 +814,7 @@ function RulesTable({
                   lost={lost}
                 >
                   {withGroup && <TableCell className="app-wide-only">{groupName(r.group, retentionText().noGroup)}</TableCell>}
-                  <TableCell>
-                    {t.ruleYearsCount(r.years)} · {r.timeZone}
-                  </TableCell>
+                  <TableCell className="app-wide-only">{period}</TableCell>
                   <TableCell className="app-wide-only app-break-words">{r.note}</TableCell>
                   <TableCell className="app-wide-only app-text-secondary">{created}</TableCell>
                 </EntryRow>

@@ -48,8 +48,9 @@ export function RunStateTag({ state }: { state: string }) {
 }
 
 /**
- * A path of a group (owner / account / folder) that wraps at each "/": a
- * <wbr> after every slash, and no break inside a name (#310).
+ * A path (owner / account / folder) of a run's group or a rule, or a rule's
+ * time zone, that wraps at each "/": a <wbr> after every slash, and no break
+ * inside a name (#310). In a flex box, put it into one element.
  */
 export function PathText({ text }: { text: string }) {
   return (

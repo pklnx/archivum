@@ -310,7 +310,7 @@ describe("loading states (#287)", () => {
     render(<RetentionPage />);
     const status = expectLoading()!;
     // Below 42rem (no media query matches in the tests, test/setup.ts): the columns a phone shows.
-    expect(skeletonHeaders(status)).toEqual([s.colRule, s.colPeriod, ""]);
+    expect(skeletonHeaders(status)).toEqual([s.colRule, ""]);
     await release();
     await screen.findByText(what5);
     expectLoaded();
@@ -415,10 +415,11 @@ describe("RetentionPage", () => {
       expect(headers.map((h) => within(h).getByRole("link").textContent)).toEqual([what5, what7]);
       expect(headers.every((h) => h.tagName === "TH" && h.getAttribute("scope") === "row")).toBe(true);
       expect(within(row(what5)).getByRole("link", { name: what5 }).getAttribute("href")).toBe("?view=retention&id=5");
-      expect(within(row(what5)).getByText(`${t.ruleYearsCount(10)} · Europe/Berlin`)).toBeTruthy();
       // The secondary columns, and the second line that replaces them below 42rem.
       const wide = screen.getAllByRole("columnheader").filter((h) => h.classList.contains("app-wide-only")).map((h) => h.textContent);
-      expect(wide).toEqual([t.ruleNote, s.created]);
+      expect(wide).toEqual([s.colPeriod, t.ruleNote, s.created]);
+      const periods = within(row(what5)).getAllByText(`${t.ruleYearsCount(10)} · Europe/Berlin`);
+      expect(periods.map((p) => p.closest(".app-narrow-only, .app-wide-only")!.classList.contains("app-narrow-only"))).toEqual([true, false]);
       expect(within(row(what5)).getAllByText("GoBD")).toHaveLength(2);
       expect(within(row(what5)).getAllByText("GoBD")[0]!.closest(".app-narrow-only")).toBeTruthy();
       // The one primary: Add rule, above the table.
@@ -1012,6 +1013,11 @@ describe("RetentionPage", () => {
       expect(screen.getByRole("button", { name: t.runHashes(2, 2) })).toBeTruthy();
       expect(screen.getByRole("button", { name: s.deleteCount(2) }).className).toContain("cds--btn--danger");
       expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("wraps a rule's path at its slashes (pklnx/archivum#292)", async () => {
+      await show("", what5);
+      expect(within(row(what5)).getByRole("link", { name: what5 }).innerHTML).toBe(`<span>${what5.replaceAll("/", "/<wbr>")}</span>`);
     });
 
     it("wraps a group's path at its slashes, not anywhere", async () => {
