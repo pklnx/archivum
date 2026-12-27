@@ -1340,17 +1340,17 @@ func cssCheck(date time.Time) message {
 // images, for web/e2e/css-images.spec.ts: SVG presentation attributes and a
 // plain SVG <style>, which the server's rewrite makes inert, an SVG <image>
 // element (/css-svg-image, not CSS, but under the same refusal), and SVG
-// <style> that x/net/html, the server's HTML parser, does not see where the
-// browser does (found in review): a duplicate attribute with the
+// <style> cases where a tree check with x/net/html also misses the <style>
+// the browser applies (found in review): a duplicate attribute with the
 // unquoted value "/" (x/net/html calls the tag self-closing, so the <style>
 // after it is HTML raw text there), and a <template> in an integration
 // point (x/net/html ends the document there). The browser joins the
-// <style>'s text children around a comment or CDATA section to url(, so the
-// rewrite, which reads raw text, sees no URL either. A mail with inline SVG
-// or MathML gets no remote images, so no path may get a request, and the
-// web UI says why after "Load remote images". Nothing in it is CSS that the
-// server's parse check finds: without the refusal by "<svg" and "<math",
-// the parser cases would load. Only this mail has the word "stereoscope".
+// <style>'s text children around a comment or CDATA section to url(, so
+// neither the CSS rewrite nor cssCouldFetch sees a URL in the raw text. A
+// mail with inline SVG or MathML gets no remote images, so no path may get
+// a request, and the web UI says why after "Load remote images". Without
+// the refusal by "<svg" and "<math", those <style> cases would load. Only
+// this mail has the word "stereoscope".
 // It sits below the kaleidoscope mail, below the rows of the list
 // screenshots.
 func cssSVGCheck(date time.Time) message {

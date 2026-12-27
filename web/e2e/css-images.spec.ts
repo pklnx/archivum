@@ -14,8 +14,9 @@ import { recorder } from "./recorder";
 // (Playwright 1.64.1) also sent it in Referer with a background. So the server makes every URL in a served
 // mail's CSS inert (neutralizeCSS in internal/web), and with "Load remote
 // images" it refuses remote images for a mail with inline SVG or MathML
-// (foreignContent) or whose CSS it parses as still loading something
-// (cssFetchSurvivors). The demo's CSS checks (tools/demo,
+// (foreignContent) or that cssCouldFetch refuses (ambiguous raw text, too
+// many attributes on a tag, or CSS that could still load something). The
+// demo's CSS checks (tools/demo,
 // cssCheck and cssSVGCheck) point every construct at its own path
 // /css-<name> on referrerOrigin, where the recorder runs (recorder.ts).
 //

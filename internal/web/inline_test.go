@@ -5,8 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/pklnx/archivum/internal/mime"
 	"github.com/pklnx/archivum/internal/store"
@@ -272,5 +276,54 @@ func TestInlineImagesStopsAfterLastImage(t *testing.T) {
 	}
 	if opened != 1 || n >= 64<<10 {
 		t.Errorf("opened %d times, read %d bytes of a %d-byte message, want once and < %d", opened, n, len(raw), 64<<10)
+	}
+}
+
+var cidRefOracle = regexp.MustCompile(`(?i)\bcid:([^"'\s)<>]+)`)
+
+func allNextCID(s string) [][]int {
+	var out [][]int
+	for off := 0; ; {
+		start, end, ok := nextCID(s[off:])
+		if !ok {
+			return out
+		}
+		out = append(out, []int{off + start, off + end, off + start + len("cid:"), off + end})
+		off += end
+	}
+}
+
+func checkNextCID(t *testing.T, s string) {
+	t.Helper()
+	got, want := allNextCID(s), cidRefOracle.FindAllStringSubmatchIndex(s, -1)
+	if !slices.EqualFunc(got, want, slices.Equal[[]int]) {
+		t.Fatalf("%q: nextCID %v, regexp %v", s, got, want)
+	}
+}
+
+func TestNextCIDMatchesRegexp(t *testing.T) {
+	// Every single byte before cid: and inside the value.
+	for b := range 256 {
+		c := string([]byte{byte(b)})
+		checkNextCID(t, c+"cid:a")
+		checkNextCID(t, "cid:a"+c+"cid:b")
+		checkNextCID(t, "cid:"+c+"a")
+	}
+	// Every Unicode code point that participates in case folding or white space.
+	for r := rune(0); r <= utf8.MaxRune; r++ {
+		if !utf8.ValidRune(r) || (r >= utf8.RuneSelf && unicode.SimpleFold(r) == r && !unicode.IsSpace(r)) {
+			continue
+		}
+		rs := string(r)
+		checkNextCID(t, rs+"cid:a")
+		checkNextCID(t, rs+"id:a")
+		checkNextCID(t, "c"+rs+"d:a")
+		checkNextCID(t, "ci"+rs+":a")
+	}
+	for _, s := range []string{
+		"", "cid:", "cid: ", "CID:A", "Cid:a@x", "acid:a", "_cid:a", "0cid:a", "-cid:a",
+		"cid:cid:a", "cid:a)cid:b<cid:c>cid:d\"cid:e'cid:f\vcid:g",
+	} {
+		checkNextCID(t, s)
 	}
 }
