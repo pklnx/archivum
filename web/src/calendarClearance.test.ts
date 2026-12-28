@@ -4,7 +4,7 @@
 // always 336 px high calendar), the wiring on a small model of the page in
 // which the scroller moves the field but not the body-appended calendar.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearance, covers, dropFor, keepCalendarClear, keyboardHeight, liftFor, sideFor, visibleView, type Side } from "./calendarClearance";
+import { clearance, covers, dropFor, keepCalendarClear, keyboardHeight, liftFor, sideFor, typingClass, typingCover, visibleView, type Side } from "./calendarClearance";
 
 const view = { top: 0, bottom: 423 };
 const calendarAt = (top: number) => ({ top, bottom: top + 336 });
@@ -729,6 +729,138 @@ describe("keepCalendarClear", () => {
     flushFrames();
     expect(() => stop()).not.toThrow();
     expect(p.scroller.scrollTop).toBe(0);
+  });
+
+  // flatpickr computes its above-field height as the sum of its children
+  // (326 px, 10 px short of Carbon's 21rem = 336 px calendar) and Carbon's
+  // margin-block-start (-2 px) pulls it another 2 px down, overlapping the
+  // field by 6 px (#294).
+  it("aligns an above-field calendar by its real rendered height, 2 px above the field (#294)", () => {
+    const vv = new Viewport(780);
+    setViewport(vv);
+    const p = page({ fieldTop: 508, above: true });
+    document.body.append(p.field);
+    // Carbon's -2 px top margin + 336 px rendered height vs flatpickr's 326 px child sum.
+    p.calendar.getBoundingClientRect = () => {
+      const t = parseFloat(p.calendar.style.top) - 2;
+      return { top: t, bottom: t + 336, left: 25, right: 313, height: 336 } as DOMRect;
+    };
+    p.field.getBoundingClientRect = () => ({ top: 508, bottom: 540, left: 25, right: 192, height: 32 } as DOMRect);
+    p.fp._positionCalendar = vi.fn(() => {
+      const f = p.field.getBoundingClientRect();
+      p.calendar.style.top = `${f.top - 326 - 2}px`;
+    });
+    p.fp._positionCalendar();
+    expect(p.calendar.getBoundingClientRect().bottom, "precondition: flatpickr overlaps field by 6 px").toBe(514);
+    keepCalendarClear(p.fp, p.field);
+    flushFrames();
+    const r = p.calendar.getBoundingClientRect();
+    expect(r.bottom).toBe(506);
+    expect(r.top).toBe(170);
+    expect(covers(r, p.field.getBoundingClientRect())).toBe(false);
+    // A second run stays at the same position.
+    const settled = p.calendar.style.top;
+    vv.dispatchEvent(new Event("resize"));
+    expect(p.calendar.style.top).toBe(settled);
+  });
+
+  // When there is not enough room above the field for the real 336 px height
+  // plus the 2 px offset and the 8 px top gap (e.g. fieldTop 330 where
+  // flatpickr opens above because 330 > 326, or fieldTop 340 where sideFor
+  // picks above), dropFor holds the top inside the window at view.top + gap (#294).
+  it("keeps an above-field calendar inside the window at the top when room above is short (#294)", () => {
+    for (const { fieldTop, viewHeight } of [
+      { fieldTop: 330, viewHeight: 500 },
+      { fieldTop: 340, viewHeight: 500 },
+      { fieldTop: 330, viewHeight: 350 },
+    ]) {
+      document.body.replaceChildren();
+      const vv = new Viewport(viewHeight);
+      setViewport(vv);
+      vi.stubGlobal("innerHeight", viewHeight);
+      Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, value: viewHeight });
+      const p = page({ fieldTop, above: true });
+      document.body.append(p.field);
+      p.calendar.getBoundingClientRect = () => {
+        const t = parseFloat(p.calendar.style.top) - 2;
+        return { top: t, bottom: t + 336, left: 25, right: 313, height: 336 } as DOMRect;
+      };
+      p.field.getBoundingClientRect = () => ({ top: fieldTop, bottom: fieldTop + 32, left: 25, right: 192, height: 32 } as DOMRect);
+      p.fp._positionCalendar = vi.fn(() => {
+        const f = p.field.getBoundingClientRect();
+        p.calendar.style.top = `${f.top - 326 - 2}px`;
+      });
+      p.fp._positionCalendar();
+      const stop = keepCalendarClear(p.fp, p.field);
+      flushFrames();
+      const r = p.calendar.getBoundingClientRect();
+      expect(r.top, `fieldTop=${fieldTop}, viewHeight=${viewHeight}`).toBe(8);
+      expect(r.bottom, `fieldTop=${fieldTop}, viewHeight=${viewHeight}`).toBe(344);
+      // A second run keeps the exact same placement.
+      vv.dispatchEvent(new Event("resize"));
+      expect(p.calendar.getBoundingClientRect().top).toBe(8);
+      stop();
+    }
+  });
+});
+
+describe("typingCover (#294)", () => {
+  const mkField = (top: number, bottom: number) => {
+    const input = document.createElement("input");
+    input.getBoundingClientRect = () => ({ top, bottom, left: 329, right: 528, width: 199, height: bottom - top }) as DOMRect;
+    document.body.append(input);
+    input.focus();
+    return input;
+  };
+  const mkCalendar = (restTop: number, slide: number) => {
+    const cal = document.createElement("div");
+    cal.getBoundingClientRect = () => ({ top: restTop + slide, bottom: restTop + 336 + slide, left: 121, right: 409, width: 288, height: 336 }) as DOMRect;
+    if (slide !== 0) cal.style.transform = `translate3d(0px, ${slide}px, 0px)`;
+    document.body.append(cal);
+    return cal;
+  };
+
+  it("ignores the opening slide transform: does not hide when the resting box is clear of the field", () => {
+    vi.stubGlobal("DOMMatrix", class { m42 = -20; });
+    const field = mkField(351, 383);
+    // Resting below the field (383..719), touching at 383; animated rect is 363..699 (20 px overlap).
+    const calendar = mkCalendar(383, -20);
+    expect(covers(calendar.getBoundingClientRect(), field.getBoundingClientRect()), "precondition: animated rect overlaps field").toBe(true);
+    const cover = typingCover();
+    const fp = { isOpen: true, calendarContainer: calendar };
+    const ev = new InputEvent("input", { bubbles: true, inputType: "insertText", data: "1" });
+    Object.defineProperty(ev, "target", { value: field });
+    cover.input(ev, fp, (t) => t === field);
+    expect(calendar.classList.contains(typingClass)).toBe(false);
+
+    // Sub-pixel rounding between WebKit's float32 rect and 6-decimal CSS matrix:
+    // r.top - m42 lands ~0.00001 px above field.bottom (383); touching edges still do not count.
+    vi.stubGlobal("DOMMatrix", class { m42 = -3.974667; });
+    calendar.getBoundingClientRect = () => ({ top: 379.02532958984375, bottom: 715.0253295898438, left: 121, right: 409, width: 288, height: 336 }) as DOMRect;
+    calendar.style.transform = "matrix(1, 0, 0, 1, 0, -3.974667)";
+    cover.input(ev, fp, (t) => t === field);
+    expect(calendar.classList.contains(typingClass)).toBe(false);
+  });
+
+  it("still hides while typing when the resting box really covers the field, at rest and during the opening slide", () => {
+    // At rest (no transform): calendar 8..344 overlaps field 330..362 by 14 px.
+    const field = mkField(330, 362);
+    const calAtRest = mkCalendar(8, 0);
+    const cover1 = typingCover();
+    const ev1 = new InputEvent("input", { bubbles: true, inputType: "insertText", data: "1" });
+    Object.defineProperty(ev1, "target", { value: field });
+    cover1.input(ev1, { isOpen: true, calendarContainer: calAtRest }, (t) => t === field);
+    expect(calAtRest.classList.contains(typingClass)).toBe(true);
+
+    // Mid-animation (m42 = -20): raw rect is -12..324 (clear of 330..362), but resting box 8..344 covers the field.
+    vi.stubGlobal("DOMMatrix", class { m42 = -20; });
+    const calSliding = mkCalendar(8, -20);
+    expect(covers(calSliding.getBoundingClientRect(), field.getBoundingClientRect()), "precondition: animated rect does not overlap yet").toBe(false);
+    const cover2 = typingCover();
+    const ev2 = new InputEvent("input", { bubbles: true, inputType: "insertText", data: "1" });
+    Object.defineProperty(ev2, "target", { value: field });
+    cover2.input(ev2, { isOpen: true, calendarContainer: calSliding }, (t) => t === field);
+    expect(calSliding.classList.contains(typingClass)).toBe(true);
   });
 });
 

@@ -154,7 +154,9 @@ export function sideFor(
 
 /**
  * Whether the calendar lies over the field: the boxes share an area in both
- * directions. Touching edges and empty boxes do not count (pklnx/archivum#205).
+ * directions. Touching edges (including sub-pixel rounding when subtracting
+ * the opening slide animation's transform, #294) and empty boxes do not count
+ * (pklnx/archivum#205).
  */
 export function covers(
   calendar: { top: number; bottom: number; left: number; right: number },
@@ -162,7 +164,7 @@ export function covers(
 ): boolean {
   const width = Math.min(calendar.right, field.right) - Math.max(calendar.left, field.left);
   const height = Math.min(calendar.bottom, field.bottom) - Math.max(calendar.top, field.top);
-  return width > 0 && height > 0;
+  return width > 0.5 && height > 0.5;
 }
 
 /** The parts of the flatpickr instance used here. */
@@ -180,6 +182,19 @@ function scrollerOf(el: HTMLElement): HTMLElement | null {
     if (y === "auto" || y === "scroll") return p;
   }
   return null;
+}
+
+/** Vertical offset of the opening slide animation (a CSS transform), in px. */
+function slideY(el: HTMLElement): number {
+  const transform = getComputedStyle(el).transform;
+  return transform && transform !== "none" && typeof DOMMatrix !== "undefined" ? new DOMMatrix(transform).m42 : 0;
+}
+
+/** The element's rect where it comes to rest, without the opening slide animation's offset (#294). */
+function restingRect(el: HTMLElement): { top: number; bottom: number; left: number; right: number } {
+  const r = el.getBoundingClientRect();
+  const dy = slideY(el);
+  return { top: r.top - dy, bottom: r.bottom - dy, left: r.left, right: r.right };
 }
 
 /** What keepCalendarClear keeps between its runs. */
@@ -231,12 +246,19 @@ export function keepCalendarClear(fp: ClearCalendar, field: HTMLElement | null, 
     const r = calendar.getBoundingClientRect();
     return { top: r.top - slide, bottom: r.bottom - slide };
   };
-  /** Moves the calendar to that side of the field, at flatpickr's 2 px. */
+  /**
+   * Moves the calendar to that side of the field, at flatpickr's 2 px.
+   * Above the field flatpickr sums its children's heights (10 px short of
+   * Carbon's 21rem calendar) and Carbon's negative top margin pulls it
+   * another 2 px down, so an already-above calendar is still aligned by its
+   * real rendered height (#294).
+   */
   const toSide = (to: Side) => {
     const r = rect();
     const f = field.getBoundingClientRect();
-    if ((r.top >= f.top ? "below" : "above") === to) return;
+    if (to === "below" && r.top >= f.top) return;
     const top = to === "below" ? f.bottom + 2 : f.top - (r.bottom - r.top) - 2;
+    if (top === r.top) return;
     calendar.style.top = `${parseFloat(calendar.style.top) + top - r.top}px`;
   };
   const place = (shift: number) => {
@@ -259,8 +281,7 @@ export function keepCalendarClear(fp: ClearCalendar, field: HTMLElement | null, 
     fp._positionCalendar?.();
     const view = visibleView(vv, window.scrollY, root.getBoundingClientRect().top);
     const headerBottom = document.querySelector(".cds--header")?.getBoundingClientRect().bottom ?? 0;
-    const transform = getComputedStyle(calendar).transform;
-    slide = transform && transform !== "none" && typeof DOMMatrix !== "undefined" ? new DOMMatrix(transform).m42 : 0;
+    slide = slideY(calendar);
     const f = field.getBoundingClientRect();
     const scrollerTop = scroller ? scroller.getBoundingClientRect().top : view.top;
     // The side in the visual viewport, not flatpickr's from the layout
@@ -270,8 +291,8 @@ export function keepCalendarClear(fp: ClearCalendar, field: HTMLElement | null, 
     // side is flatpickr's choice.
     const room = scroller && keyboard > 0 ? scrollRoom(f, view, scrollerTop, headerBottom, gap) : 0;
     const want = sideFor(f, r.bottom - r.top, view, side.current, room);
-    if (want) toSide(want);
     side.current = want ?? (r.top >= f.top ? "below" : "above");
+    toSide(side.current);
     const c = rect();
     // The field the user types in: the end field lies under the start field
     // when the two are stacked (layout.css).
@@ -369,7 +390,7 @@ export function typingCover() {
     const calendar = fp?.calendarContainer;
     if (!fp || !calendar) return;
     const focused = document.activeElement;
-    const hide = typed && !!fp.isOpen && isField(focused) && covers(calendar.getBoundingClientRect(), (focused as HTMLElement).getBoundingClientRect());
+    const hide = typed && !!fp.isOpen && isField(focused) && covers(restingRect(calendar), (focused as HTMLElement).getBoundingClientRect());
     calendar.classList.toggle(typingClass, hide);
   };
   /**

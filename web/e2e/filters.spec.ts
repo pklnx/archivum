@@ -174,8 +174,8 @@ for (const size of [
       await until.click();
       await expect(calendar).toBeVisible();
       await until.fill("10/05/2026");
-      // A press on the form beside the fields: settled, the popover stays.
-      await form.locator("legend", { hasText: /^Date$/ }).click();
+      await expect(calendar).toBeVisible(); // Still visible clear of the fields; click form's uncovered bottom-right to settle (#294).
+      await form.boundingBox().then((b) => form.click({ position: { x: b!.width - 12, y: b!.height - 12 } }));
       await expect(calendar).toHaveCount(0);
       await expect(form).toBeVisible();
       await expect(page).toHaveURL(/[?&]q=before%3A2026-10-06(&|$)/);
@@ -835,3 +835,78 @@ for (const lang of [
     });
   }
 }
+
+// A calendar that opens above the fields is placed by its real rendered height
+// and ends 2 px above the start field, clear of the fields, so typing keeps it
+// visible (#294). Where there is not enough room above for the real height,
+// the calendar stays inside the window at the top and remains reachable, and
+// still hides while typing over the covered field.
+for (const lang of [
+  { locale: "en-US", button: "Filters", since: "Since", nextMonth: "Next month" },
+  { locale: "de-DE", button: "Filter", since: "Ab", nextMonth: "Nächster Monat" },
+]) {
+  for (const size of [
+    { name: "phone 390×780", viewport: { width: 390, height: 780 } },
+    { name: "phone 320×568", viewport: { width: 320, height: 568 } },
+  ]) {
+    test.describe(`above-field calendar, ${lang.locale}, ${size.name}`, () => {
+      test.use({ viewport: size.viewport, locale: lang.locale });
+
+      test("ends 2 px above the field without covering it, and stays visible while typing (#294)", async ({ page }) => {
+        await page.goto("/");
+        await page.getByRole("button", { name: lang.button, exact: true }).click();
+        const form = page.getByRole("group", { name: lang.button, exact: true });
+        const since = form.getByRole("textbox", { name: lang.since });
+        const calendar = page.locator(".flatpickr-calendar.open");
+        await since.click();
+        await expect(calendar).toBeVisible();
+        await calendar.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)).then(() => undefined));
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const r = await since.evaluate((f) => {
+          const c = document.querySelector(".flatpickr-calendar.open")!.getBoundingClientRect();
+          const b = f.getBoundingClientRect();
+          return { cal: { top: c.top, bottom: c.bottom, height: c.height }, field: { top: b.top, bottom: b.bottom } };
+        });
+        expect(r.cal.top, `calendar stays inside the window: ${JSON.stringify(r)}`).toBeGreaterThanOrEqual(0);
+        expect(Math.abs(r.field.top - r.cal.bottom - 2), `ends 2 px above the field: ${JSON.stringify(r)}`).toBeLessThanOrEqual(1);
+        await page.keyboard.type("1");
+        await expect(calendar).toBeVisible();
+      });
+    });
+  }
+}
+
+test.describe("short window with less room above than the calendar's real height (de-DE 1280×500)", () => {
+  test.use({ viewport: { width: 1280, height: 500 }, locale: "de-DE" });
+
+  test("the calendar stays inside the window top, stays reachable, and still hides while typing over the field (#294)", async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Filter", exact: true }).click();
+    const form = page.getByRole("group", { name: "Filter", exact: true });
+    const since = form.getByRole("textbox", { name: "Ab" });
+    const calendar = page.locator(".flatpickr-calendar.open");
+    await since.click();
+    await expect(calendar).toBeVisible();
+    await calendar.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)).then(() => undefined));
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const r = await since.evaluate((f) => {
+      const c = document.querySelector(".flatpickr-calendar.open")!.getBoundingClientRect();
+      const b = f.getBoundingClientRect();
+      const m = document.querySelector(".flatpickr-calendar.open .flatpickr-months")!.getBoundingClientRect();
+      return { cal: { top: c.top, bottom: c.bottom, height: c.height }, months: { top: m.top, bottom: m.bottom }, field: { top: b.top, bottom: b.bottom } };
+    });
+    expect(r.field.top, `precondition: room above is less than real height + 2: ${JSON.stringify(r)}`).toBeLessThan(r.cal.height + 2);
+    expect(r.cal.top, `calendar does not leave the window at the top: ${JSON.stringify(r)}`).toBeGreaterThanOrEqual(7.5);
+    expect(r.months.top, "month header is inside the window").toBeGreaterThanOrEqual(0);
+    // Still covers the field at rest, so typing hides it (#205, #294).
+    expect(r.cal.bottom, `precondition: clamped calendar covers field at rest: ${JSON.stringify(r)}`).toBeGreaterThan(r.field.top);
+    await page.keyboard.type("1");
+    await expect(calendar).toBeHidden();
+    // ArrowDown shows it again and its month navigation is reachable.
+    await page.keyboard.press("ArrowDown");
+    await expect(calendar).toBeVisible();
+    const monthBefore = await calendar.locator(".flatpickr-current-month").textContent();
+    await calendar.getByLabel("Nächster Monat").click();
+    await expect(calendar.locator(".flatpickr-current-month")).not.toHaveText(monthBefore ?? "");
+  });
+});
