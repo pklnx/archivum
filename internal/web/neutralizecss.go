@@ -302,34 +302,70 @@ const maxCheckedAttrs = 1000
 // element's end tag in the same state and see the same tags after it, so
 // every style attribute and <style> element the browser can apply is one
 // cssCouldFetch has read with scanCSS.
+//
+// plainMarkup checks doc first with htmlScanner (which follows the HTML
+// standard and keeps nothing of a token); tokenizerCouldFetch then checks
+// style attributes (with character references decoded) and <style> text with
+// x/net/html's Tokenizer while walking htmlScanner alongside it, refusing if
+// the two disagree on any token's kind or end (as in 13.2.5.23).
 func cssCouldFetch(doc string) bool {
-	if !plainMarkup(doc) {
-		return true
+	return !plainMarkup(doc) || tokenizerCouldFetch(doc)
+}
+
+func scannerTokenKind(tt html.TokenType) htmlTokenKind {
+	switch tt {
+	case html.TextToken:
+		return htmlText
+	case html.StartTagToken, html.SelfClosingTagToken:
+		return htmlStartTag
+	case html.EndTagToken:
+		return htmlEndTag
+	case html.CommentToken:
+		return htmlComment
+	case html.DoctypeToken:
+		return htmlDoctype
+	default:
+		return htmlEnd
 	}
+}
+
+func tokenizerCouldFetch(doc string) bool {
 	found := false
 	check := func(css []byte) {
 		scanCSS(string(css), false, false, func(cssReport) bool { found = true; return false })
 	}
 	z := html.NewTokenizer(strings.NewReader(doc))
+	s := htmlScanner{doc: doc}
 	style := false
 	for off := 0; !found; {
 		tt := z.Next()
+		k := s.next()
+		if scannerTokenKind(tt) != k {
+			return true
+		}
+		if tt == html.ErrorToken {
+			return s.end != len(doc)
+		}
 		n := len(z.Raw())
+		if s.end != off+n {
+			return true
+		}
 		wasStyle := style
 		style = false
 		switch tt {
-		case html.ErrorToken:
-			return false
 		case html.StartTagToken, html.SelfClosingTagToken:
 			name, more := z.TagName()
 			style = string(name) == "style"
+			if s.raw == "noscript" {
+				s.raw = ""
+			}
 			if string(name) == "noscript" {
 				z.NextIsNotRawText()
 			}
 			for more {
-				var k, v []byte
-				if k, v, more = z.TagAttr(); string(k) == "style" {
-					check(v)
+				var attr, val []byte
+				if attr, val, more = z.TagAttr(); string(attr) == "style" {
+					check(val)
 				}
 			}
 		case html.TextToken:

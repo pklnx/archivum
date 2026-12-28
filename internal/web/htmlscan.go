@@ -14,9 +14,12 @@ const (
 	htmlDoctype
 )
 
-// htmlScanner finds the tokens of doc: the same bytes and kinds as
-// x/net/html's Tokenizer, but it keeps nothing of a token, so a tag with a
-// million attributes costs no memory (FuzzHTMLScanner compares the two).
+// htmlScanner finds the tokens of doc as the HTML standard tokenizes HTML
+// outside foreign content: the same bytes and kinds as x/net/html's
+// Tokenizer, except in 13.2.5.23 where x/net/html leaves the escaped script
+// state at a "<" not followed by an ASCII letter or "/". It keeps nothing of
+// a token, so a tag with a million attributes costs no memory
+// (FuzzHTMLScanner compares the two).
 type htmlScanner struct {
 	doc        string
 	start, end int    // the current token
@@ -243,7 +246,9 @@ func rawTextEnd(d string, i int, name string) int {
 
 // scriptEnd is rawTextEnd for a script: a "</script>" inside "<!--" and
 // "<script" does not end it. The states are those of the HTML spec
-// (13.2.5.4 and 13.2.5.15 to 13.2.5.31), as x/net/html has them.
+// (13.2.5.4 and 13.2.5.15 to 13.2.5.31); unlike x/net/html, a "<" in the
+// escaped state followed by neither an ASCII letter nor "/" stays escaped
+// (13.2.5.23).
 func scriptEnd(d string, i int) int {
 	const name = "script"
 	const (
@@ -312,7 +317,6 @@ func scriptEnd(d string, i int) int {
 			}
 		default:
 			i++
-			st = data
 		}
 		dashes = 0
 	}

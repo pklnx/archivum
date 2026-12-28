@@ -164,13 +164,15 @@ test("CSS images in a mail stay unloaded after Load remote images (full Chromium
 });
 
 // The stereoscope check: a mail with inline SVG and MathML, among them SVG
-// <style> that the server's HTML parser does not see where the browser
-// does (a duplicate attribute with the value "/", a <template> in an
-// integration point). The server refuses remote images for any such mail,
-// so the CSP of its ?images=1 document keeps img-src data:, and the browser
-// blocks every remote image of that document before it issues a request.
-// None may have been issued once that document is loaded, nor by the end,
-// and the view says that remote images stay blocked.
+// <style> where the browser joins text children around a comment or CDATA
+// section to url( (neither the CSS rewrite nor cssCouldFetch sees a URL in
+// the raw text, and a tree check with x/net/html misses those <style>
+// elements as well). The server refuses remote images for any mail with
+// inline SVG or MathML (foreignContent), so the CSP of its ?images=1
+// document keeps img-src data:, and the browser blocks every remote image
+// of that document before it issues a request. None may have been issued
+// once that document is loaded, nor by the end, and the view says that
+// remote images stay blocked.
 test("a mail with inline SVG or MathML gets no remote images, and the view says so", async ({ page, context }) => {
   const server = await recorder(context);
   const requests = issuedCSS(context);

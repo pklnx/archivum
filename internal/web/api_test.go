@@ -851,6 +851,92 @@ func TestMessageHTMLCSSRefused(t *testing.T) {
 	}
 }
 
+func TestMessageHTMLScriptStates(t *testing.T) {
+	f := newAPIFixture(t)
+	uid := uint32(10)
+
+	const rawURL = "url(https://images.example/m.png)"
+	const inertURL = "url(data:,https://images.example/m.png)"
+	divTail := `<!--</script><div style="mask-image:` + rawURL + `;background:#000;width:50px;height:50px">x</div>-->`
+	for _, c := range []struct{ name, body string }{
+		{"lt question", `<script><!----!><?<script></script>` + divTail},
+		{"lt bang", `<script><!----!><!x<script></script>` + divTail},
+		{"lt digit", `<script><!--<1<script>--!></script>` + divTail},
+		{"lt question style", `<script><!----!><?<script></script><!--</script><style>div{mask-image:` + rawURL + `}</style><div>x</div>-->`},
+	} {
+		key := "script " + c.name
+		f.addMessage("alice", "INBOX", key, htmlMail(strings.ReplaceAll(key, " ", "-"), c.body), uid)
+		uid++
+		plain, img, d := f.cssHTML(key, false)
+		if strings.Contains(plain, rawURL) || !strings.Contains(plain, inertURL) {
+			t.Errorf("%s: CSS URL not neutralized in %q", c.name, plain)
+		}
+		if img != "data:" || d["images_refused"] != nil {
+			t.Errorf("%s without images: img-src %q, details %v", c.name, img, d)
+		}
+		withImages, img, d := f.cssHTML(key, true)
+		if withImages != plain {
+			t.Errorf("%s: images=1 body %q differs from %q", c.name, withImages, plain)
+		}
+		if img != "data:" || d["images"] != true || d["images_refused"] != "css" {
+			t.Errorf("%s images=1: img-src %q, details %v", c.name, img, d)
+		}
+		if f.remoteImagesRefused(key) {
+			t.Errorf("%s: remoteImagesRefused true, want false", c.name)
+		}
+	}
+
+	const imgTag = `<img src="https://images.example/i.png">`
+	for _, c := range []struct {
+		name, body, img, refused string
+	}{
+		{
+			"json-ld",
+			`<script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","name":"Shop"}</script>` + imgTag,
+			"data: https: http:", "",
+		},
+		{
+			"comment wrapped",
+			"<script><!--\nif (a < 2) { a = 1; }\n//--></script>" + imgTag,
+			"data: https: http:", "",
+		},
+		{
+			"document.write comment wrapped",
+			"<script><!--\ndocument.write('<img src=\"https://images.example/p.gif\">');\n//--></script>" + imgTag,
+			"data: https: http:", "",
+		},
+		{
+			"document.write html comment",
+			`<script>document.write('<!-- banner -->')</script>` + imgTag,
+			"data: https: http:", "",
+		},
+		{
+			"document.write js comment tag",
+			`<script>/* banner */ document.write('<img src="https://images.example/p.gif">')</script>` + imgTag,
+			"data:", "css",
+		},
+	} {
+		key := "control " + c.name
+		f.addMessage("alice", "INBOX", key, htmlMail(strings.ReplaceAll(key, " ", "-"), c.body), uid)
+		uid++
+		plain, img, d := f.cssHTML(key, false)
+		if img != "data:" || d["images_refused"] != nil {
+			t.Errorf("%s without images: img-src %q, details %v", c.name, img, d)
+		}
+		withImages, img, d := f.cssHTML(key, true)
+		if withImages != plain {
+			t.Errorf("%s: images=1 body %q differs from %q", c.name, withImages, plain)
+		}
+		var refused any
+		if c.refused != "" {
+			refused = c.refused
+		}
+		if img != c.img || d["images"] != true || d["images_refused"] != refused {
+			t.Errorf("%s images=1: img-src %q, details %v", c.name, img, d)
+		}
+	}
+}
+
 // Only the rendering changes (#459): /raw, the stored blob and a part keep
 // the archived bytes, links, resource hints, referrer policies and CSS URLs
 // and all, while /html is rewritten.

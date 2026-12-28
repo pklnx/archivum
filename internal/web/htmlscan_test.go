@@ -20,12 +20,16 @@ import (
 
 func checkScanner(t *testing.T, doc string) {
 	t.Helper()
+	checkWHATWGScanner(t, doc)
 	for _, markup := range []bool{false, true} {
 		z := html.NewTokenizer(strings.NewReader(doc))
 		s := htmlScanner{doc: doc}
+		wasScript := false
 		for off := 0; ; {
 			tt := z.Next()
 			k := s.next()
+			inScript := wasScript
+			wasScript = false
 			var want htmlTokenKind
 			switch tt {
 			case html.TextToken:
@@ -47,10 +51,17 @@ func checkScanner(t *testing.T, doc string) {
 			}
 			off += len(z.Raw())
 			if s.end != off {
+				// The sole token-boundary difference between the HTML standard
+				// and x/net/html: 13.2.5.23 (a "<" in escaped script data
+				// followed by neither an ASCII letter nor "/").
+				if inScript && k == htmlText && off == xnetScriptEnd(doc, s.start) {
+					break
+				}
 				t.Fatalf("%q (markup=%v): %v ends at %d, want %d", doc, markup, tt, s.end, off)
 			}
 			if want == htmlStartTag {
 				name, _ := z.TagName()
+				wasScript = string(name) == "script"
 				if markup && string(name) == "noscript" {
 					z.NextIsNotRawText()
 				}
@@ -62,18 +73,918 @@ func checkScanner(t *testing.T, doc string) {
 	}
 }
 
+// xnetScriptEnd is scriptEnd with x/net/html's 13.2.5.23 transition (leaving
+// escaped script data on a "<" followed by neither an ASCII letter nor "/"),
+// used only to verify that FuzzHTMLScanner's sole exception is 13.2.5.23.
+func xnetScriptEnd(d string, i int) int {
+	const name = "script"
+	const (
+		data = iota
+		escaped
+		double
+	)
+	st, dashes := data, 0
+	for i < len(d) {
+		c := d[i]
+		if st == data {
+			j := strings.IndexByte(d[i:], '<')
+			if j < 0 {
+				return len(d)
+			}
+			i += j
+			switch {
+			case strings.HasPrefix(d[i:], "<!--"):
+				i += 4
+				st, dashes = escaped, 2
+			case strings.HasPrefix(d[i:], "</"):
+				ok, cut := rawEndTag(d, i, name)
+				if ok {
+					return i
+				}
+				if cut {
+					return len(d)
+				}
+				i += 2
+			default:
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '-':
+			dashes = min(dashes+1, 2)
+			i++
+			continue
+		case c == '>' && dashes == 2:
+			st = data
+			i++
+			continue
+		case c != '<':
+			i++
+		case strings.HasPrefix(d[i:], "</"):
+			ok, cut := rawEndTag(d, i, name)
+			if cut || ok && st == escaped {
+				if ok {
+					return i
+				}
+				return len(d)
+			}
+			i += 2
+			if ok {
+				i += len(name) + 1
+				st = escaped
+			}
+		case st == double:
+			i++
+		case i+1 < len(d) && isASCIIAlpha(d[i+1]):
+			i++
+			if hasPrefixASCIIFold(d[i:], name) && i+len(name) < len(d) && isTagNameEnd(d[i+len(name)]) {
+				i += len(name) + 1
+				st = double
+			}
+		default:
+			i++
+			st = data
+		}
+		dashes = 0
+	}
+	return len(d)
+}
+
+// checkWHATWGScanner compares htmlScanner against a literal byte-by-byte
+// state machine of the HTML standard's tokenization states (13.2.5), with no
+// index-jumping shortcuts and no exceptions.
+func checkWHATWGScanner(t *testing.T, doc string) {
+	t.Helper()
+	for _, noscriptMarkup := range []bool{false, true} {
+		want := whatwgTokenize(doc, noscriptMarkup)
+		s := htmlScanner{doc: doc}
+		for idx, w := range want {
+			k := s.next()
+			if k != w.kind || s.start != w.start || s.end != w.end {
+				t.Fatalf("%q (noscriptMarkup=%v) token %d: got (%d, %d..%d), want (%d, %d..%d)",
+					doc, noscriptMarkup, idx, k, s.start, s.end, w.kind, w.start, w.end)
+			}
+			if k == htmlStartTag && noscriptMarkup && s.isTag("noscript") {
+				s.raw = ""
+			}
+		}
+		if k := s.next(); k != htmlEnd {
+			t.Fatalf("%q (noscriptMarkup=%v): extra token %d at %d..%d", doc, noscriptMarkup, k, s.start, s.end)
+		}
+	}
+}
+
+type whatwgTok struct {
+	kind       htmlTokenKind
+	start, end int
+}
+
+// whatwgTokenize implements the HTML standard's Section 13.2.5 state machine
+// byte by byte for HTML content (outside foreign content). Note: "</>" emits
+// htmlComment here to match x/net/html and preambleOffset (in the standard
+// "</>" emits nothing and returns to Data state at the exact same offset).
+func whatwgTokenize(d string, noscriptMarkup bool) []whatwgTok {
+	const (
+		stData = iota
+		stRCDATA
+		stRAWTEXT
+		stScriptData
+		stPLAINTEXT
+		stTagOpen
+		stEndTagOpen
+		stTagName
+		stRCDATALT
+		stRCDATAEndTagOpen
+		stRCDATAEndTagName
+		stRAWTEXTLT
+		stRAWTEXTEndTagOpen
+		stRAWTEXTEndTagName
+		stScriptLT
+		stScriptEndTagOpen
+		stScriptEndTagName
+		stScriptEscapeStart
+		stScriptEscapeStartDash
+		stScriptEscaped
+		stScriptEscapedDash
+		stScriptEscapedDashDash
+		stScriptEscapedLT
+		stScriptEscapedEndTagOpen
+		stScriptEscapedEndTagName
+		stScriptDoubleEscapeStart
+		stScriptDoubleEscaped
+		stScriptDoubleEscapedDash
+		stScriptDoubleEscapedDashDash
+		stScriptDoubleEscapedLT
+		stScriptDoubleEscapeEnd
+		stBeforeAttrName
+		stAttrName
+		stAfterAttrName
+		stBeforeAttrVal
+		stAttrValDQ
+		stAttrValSQ
+		stAttrValUQ
+		stAfterAttrValQ
+		stSelfClosing
+		stBogusComment
+		stMarkupDeclOpen
+		stCommentStart
+		stCommentStartDash
+		stComment
+		stCommentLT
+		stCommentLTBang
+		stCommentLTBangDash
+		stCommentLTBangDashDash
+		stCommentEndDash
+		stCommentEnd
+		stCommentEndBang
+		stDOCTYPE
+	)
+
+	var out []whatwgTok
+	textStart := -1
+	flushText := func(at int) {
+		if textStart >= 0 && at > textStart {
+			out = append(out, whatwgTok{htmlText, textStart, at})
+		}
+		textStart = -1
+	}
+	addText := func(at int) {
+		if textStart < 0 {
+			textStart = at
+		}
+	}
+	isSpace := func(c byte) bool {
+		return c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == ' '
+	}
+	lower := func(c byte) byte {
+		if 'A' <= c && c <= 'Z' {
+			return c + ('a' - 'A')
+		}
+		return c
+	}
+
+	st := stData
+	tokStart := 0
+	isEndTag := false
+	var tagName, lastStartTag, tempBuf []byte
+
+	emitTag := func(end int) {
+		flushText(tokStart)
+		name := string(tagName)
+		kind := htmlStartTag
+		if isEndTag {
+			kind = htmlEndTag
+		}
+		out = append(out, whatwgTok{kind, tokStart, end})
+		st = stData
+		if !isEndTag {
+			lastStartTag = append(lastStartTag[:0], tagName...)
+			switch name {
+			case "title", "textarea":
+				st = stRCDATA
+			case "style", "xmp", "iframe", "noembed", "noframes":
+				st = stRAWTEXT
+			case "noscript":
+				if !noscriptMarkup {
+					st = stRAWTEXT
+				}
+			case "script":
+				st = stScriptData
+			case "plaintext":
+				st = stPLAINTEXT
+			}
+		}
+	}
+
+	for i := 0; i < len(d); {
+		c := d[i]
+		switch st {
+		case stData:
+			if c == '<' {
+				tokStart = i
+				st = stTagOpen
+				i++
+			} else {
+				addText(i)
+				i++
+			}
+		case stPLAINTEXT:
+			addText(i)
+			i++
+		case stTagOpen:
+			switch {
+			case c == '!':
+				st = stMarkupDeclOpen
+				i++
+			case c == '/':
+				flushText(tokStart)
+				st = stEndTagOpen
+				i++
+			case isASCIIAlpha(c):
+				flushText(tokStart)
+				isEndTag = false
+				tagName = tagName[:0]
+				st = stTagName // reconsume
+			case c == '?':
+				flushText(tokStart)
+				st = stBogusComment // reconsume
+			default:
+				addText(tokStart)
+				st = stData // reconsume
+			}
+		case stEndTagOpen:
+			switch {
+			case isASCIIAlpha(c):
+				flushText(tokStart)
+				isEndTag = true
+				tagName = tagName[:0]
+				st = stTagName // reconsume
+			case c == '>':
+				flushText(tokStart)
+				out = append(out, whatwgTok{htmlComment, tokStart, i + 1})
+				st = stData
+				i++
+			default:
+				flushText(tokStart)
+				st = stBogusComment // reconsume
+			}
+		case stTagName:
+			switch {
+			case isSpace(c):
+				st = stBeforeAttrName
+				i++
+			case c == '/':
+				st = stSelfClosing
+				i++
+			case c == '>':
+				emitTag(i + 1)
+				i++
+			default:
+				tagName = append(tagName, lower(c))
+				i++
+			}
+		case stBeforeAttrName:
+			switch {
+			case isSpace(c):
+				i++
+			case c == '/', c == '>':
+				st = stAfterAttrName // reconsume
+			case c == '=':
+				st = stAttrName
+				i++
+			default:
+				st = stAttrName // reconsume
+			}
+		case stAttrName:
+			switch {
+			case isSpace(c), c == '/', c == '>':
+				st = stAfterAttrName // reconsume
+			case c == '=':
+				st = stBeforeAttrVal
+				i++
+			default:
+				i++
+			}
+		case stAfterAttrName:
+			switch {
+			case isSpace(c):
+				i++
+			case c == '/':
+				st = stSelfClosing
+				i++
+			case c == '=':
+				st = stBeforeAttrVal
+				i++
+			case c == '>':
+				emitTag(i + 1)
+				i++
+			default:
+				st = stAttrName // reconsume
+			}
+		case stBeforeAttrVal:
+			switch {
+			case isSpace(c):
+				i++
+			case c == '"':
+				st = stAttrValDQ
+				i++
+			case c == '\'':
+				st = stAttrValSQ
+				i++
+			case c == '>':
+				emitTag(i + 1)
+				i++
+			default:
+				st = stAttrValUQ // reconsume
+			}
+		case stAttrValDQ:
+			if c == '"' {
+				st = stAfterAttrValQ
+			}
+			i++
+		case stAttrValSQ:
+			if c == '\'' {
+				st = stAfterAttrValQ
+			}
+			i++
+		case stAttrValUQ:
+			switch {
+			case isSpace(c):
+				st = stBeforeAttrName
+				i++
+			case c == '>':
+				emitTag(i + 1)
+				i++
+			default:
+				i++
+			}
+		case stAfterAttrValQ:
+			switch {
+			case isSpace(c):
+				st = stBeforeAttrName
+				i++
+			case c == '/':
+				st = stSelfClosing
+				i++
+			case c == '>':
+				emitTag(i + 1)
+				i++
+			default:
+				st = stBeforeAttrName // reconsume
+			}
+		case stSelfClosing:
+			if c == '>' {
+				emitTag(i + 1)
+				i++
+			} else {
+				st = stBeforeAttrName // reconsume
+			}
+		case stBogusComment:
+			if c == '>' {
+				out = append(out, whatwgTok{htmlComment, tokStart, i + 1})
+				st = stData
+			}
+			i++
+		case stMarkupDeclOpen:
+			flushText(tokStart)
+			switch {
+			case strings.HasPrefix(d[i:], "--"):
+				st = stCommentStart
+				i += 2
+			case hasPrefixASCIIFold(d[i:], "doctype"):
+				st = stDOCTYPE
+				i += 7
+			default:
+				st = stBogusComment // reconsume (includes <![CDATA[ outside foreign content)
+			}
+		case stDOCTYPE:
+			if c == '>' {
+				out = append(out, whatwgTok{htmlDoctype, tokStart, i + 1})
+				st = stData
+			}
+			i++
+		case stCommentStart:
+			switch c {
+			case '-':
+				st = stCommentStartDash
+				i++
+			case '>':
+				out = append(out, whatwgTok{htmlComment, tokStart, i + 1})
+				st = stData
+				i++
+			default:
+				st = stComment // reconsume
+			}
+		case stCommentStartDash:
+			switch c {
+			case '-':
+				st = stCommentEnd
+				i++
+			case '>':
+				out = append(out, whatwgTok{htmlComment, tokStart, i + 1})
+				st = stData
+				i++
+			default:
+				st = stComment // reconsume
+			}
+		case stComment:
+			switch c {
+			case '<':
+				st = stCommentLT
+			case '-':
+				st = stCommentEndDash
+			}
+			i++
+		case stCommentLT:
+			switch c {
+			case '!':
+				st = stCommentLTBang
+				i++
+			case '<':
+				i++
+			default:
+				st = stComment // reconsume
+			}
+		case stCommentLTBang:
+			if c == '-' {
+				st = stCommentLTBangDash
+				i++
+			} else {
+				st = stComment // reconsume
+			}
+		case stCommentLTBangDash:
+			if c == '-' {
+				st = stCommentLTBangDashDash
+				i++
+			} else {
+				st = stCommentEndDash // reconsume
+			}
+		case stCommentLTBangDashDash:
+			st = stCommentEnd // reconsume
+		case stCommentEndDash:
+			if c == '-' {
+				st = stCommentEnd
+				i++
+			} else {
+				st = stComment // reconsume
+			}
+		case stCommentEnd:
+			switch c {
+			case '>':
+				out = append(out, whatwgTok{htmlComment, tokStart, i + 1})
+				st = stData
+				i++
+			case '!':
+				st = stCommentEndBang
+				i++
+			case '-':
+				i++
+			default:
+				st = stComment // reconsume
+			}
+		case stCommentEndBang:
+			switch c {
+			case '-':
+				st = stCommentEndDash
+				i++
+			case '>':
+				out = append(out, whatwgTok{htmlComment, tokStart, i + 1})
+				st = stData
+				i++
+			default:
+				st = stComment // reconsume
+			}
+		case stRCDATA:
+			if c == '<' {
+				tokStart = i
+				st = stRCDATALT
+				i++
+			} else {
+				addText(i)
+				i++
+			}
+		case stRCDATALT:
+			if c == '/' {
+				tempBuf = tempBuf[:0]
+				st = stRCDATAEndTagOpen
+				i++
+			} else {
+				addText(tokStart)
+				st = stRCDATA // reconsume
+			}
+		case stRCDATAEndTagOpen:
+			if isASCIIAlpha(c) {
+				isEndTag = true
+				tagName = tagName[:0]
+				st = stRCDATAEndTagName // reconsume
+			} else {
+				addText(tokStart)
+				st = stRCDATA // reconsume
+			}
+		case stRCDATAEndTagName:
+			if isASCIIAlpha(c) {
+				tagName = append(tagName, lower(c))
+				tempBuf = append(tempBuf, c)
+				i++
+				continue
+			}
+			if string(tagName) == string(lastStartTag) && (isSpace(c) || c == '/' || c == '>') {
+				flushText(tokStart)
+				switch {
+				case isSpace(c):
+					st = stBeforeAttrName
+					i++
+				case c == '/':
+					st = stSelfClosing
+					i++
+				case c == '>':
+					emitTag(i + 1)
+					i++
+				}
+				continue
+			}
+			addText(tokStart)
+			st = stRCDATA // reconsume
+		case stRAWTEXT:
+			if c == '<' {
+				tokStart = i
+				st = stRAWTEXTLT
+				i++
+			} else {
+				addText(i)
+				i++
+			}
+		case stRAWTEXTLT:
+			if c == '/' {
+				tempBuf = tempBuf[:0]
+				st = stRAWTEXTEndTagOpen
+				i++
+			} else {
+				addText(tokStart)
+				st = stRAWTEXT // reconsume
+			}
+		case stRAWTEXTEndTagOpen:
+			if isASCIIAlpha(c) {
+				isEndTag = true
+				tagName = tagName[:0]
+				st = stRAWTEXTEndTagName // reconsume
+			} else {
+				addText(tokStart)
+				st = stRAWTEXT // reconsume
+			}
+		case stRAWTEXTEndTagName:
+			if isASCIIAlpha(c) {
+				tagName = append(tagName, lower(c))
+				tempBuf = append(tempBuf, c)
+				i++
+				continue
+			}
+			if string(tagName) == string(lastStartTag) && (isSpace(c) || c == '/' || c == '>') {
+				flushText(tokStart)
+				switch {
+				case isSpace(c):
+					st = stBeforeAttrName
+					i++
+				case c == '/':
+					st = stSelfClosing
+					i++
+				case c == '>':
+					emitTag(i + 1)
+					i++
+				}
+				continue
+			}
+			addText(tokStart)
+			st = stRAWTEXT // reconsume
+		case stScriptData:
+			if c == '<' {
+				tokStart = i
+				st = stScriptLT
+				i++
+			} else {
+				addText(i)
+				i++
+			}
+		case stScriptLT:
+			switch c {
+			case '/':
+				tempBuf = tempBuf[:0]
+				st = stScriptEndTagOpen
+				i++
+			case '!':
+				addText(tokStart)
+				st = stScriptEscapeStart
+				i++
+			default:
+				addText(tokStart)
+				st = stScriptData // reconsume
+			}
+		case stScriptEndTagOpen:
+			if isASCIIAlpha(c) {
+				isEndTag = true
+				tagName = tagName[:0]
+				st = stScriptEndTagName // reconsume
+			} else {
+				addText(tokStart)
+				st = stScriptData // reconsume
+			}
+		case stScriptEndTagName:
+			if isASCIIAlpha(c) {
+				tagName = append(tagName, lower(c))
+				tempBuf = append(tempBuf, c)
+				i++
+				continue
+			}
+			if string(tagName) == string(lastStartTag) && (isSpace(c) || c == '/' || c == '>') {
+				flushText(tokStart)
+				switch {
+				case isSpace(c):
+					st = stBeforeAttrName
+					i++
+				case c == '/':
+					st = stSelfClosing
+					i++
+				case c == '>':
+					emitTag(i + 1)
+					i++
+				}
+				continue
+			}
+			addText(tokStart)
+			st = stScriptData // reconsume
+		case stScriptEscapeStart:
+			if c == '-' {
+				st = stScriptEscapeStartDash
+				i++
+			} else {
+				st = stScriptData // reconsume
+			}
+		case stScriptEscapeStartDash:
+			if c == '-' {
+				st = stScriptEscapedDashDash
+				i++
+			} else {
+				st = stScriptData // reconsume
+			}
+		case stScriptEscaped:
+			switch c {
+			case '-':
+				st = stScriptEscapedDash
+				i++
+			case '<':
+				tokStart = i
+				st = stScriptEscapedLT
+				i++
+			default:
+				addText(i)
+				i++
+			}
+		case stScriptEscapedDash:
+			switch c {
+			case '-':
+				st = stScriptEscapedDashDash
+				i++
+			case '<':
+				tokStart = i
+				st = stScriptEscapedLT
+				i++
+			default:
+				addText(i)
+				st = stScriptEscaped
+				i++
+			}
+		case stScriptEscapedDashDash:
+			switch c {
+			case '-':
+				addText(i)
+				i++
+			case '<':
+				tokStart = i
+				st = stScriptEscapedLT
+				i++
+			case '>':
+				addText(i)
+				st = stScriptData
+				i++
+			default:
+				addText(i)
+				st = stScriptEscaped
+				i++
+			}
+		case stScriptEscapedLT:
+			switch {
+			case c == '/':
+				tempBuf = tempBuf[:0]
+				st = stScriptEscapedEndTagOpen
+				i++
+			case isASCIIAlpha(c):
+				addText(tokStart)
+				tempBuf = tempBuf[:0]
+				st = stScriptDoubleEscapeStart // reconsume
+			default:
+				addText(tokStart)
+				st = stScriptEscaped // reconsume (13.2.5.23)
+			}
+		case stScriptEscapedEndTagOpen:
+			if isASCIIAlpha(c) {
+				isEndTag = true
+				tagName = tagName[:0]
+				st = stScriptEscapedEndTagName // reconsume
+			} else {
+				addText(tokStart)
+				st = stScriptEscaped // reconsume
+			}
+		case stScriptEscapedEndTagName:
+			if isASCIIAlpha(c) {
+				tagName = append(tagName, lower(c))
+				tempBuf = append(tempBuf, c)
+				i++
+				continue
+			}
+			if string(tagName) == string(lastStartTag) && (isSpace(c) || c == '/' || c == '>') {
+				flushText(tokStart)
+				switch {
+				case isSpace(c):
+					st = stBeforeAttrName
+					i++
+				case c == '/':
+					st = stSelfClosing
+					i++
+				case c == '>':
+					emitTag(i + 1)
+					i++
+				}
+				continue
+			}
+			addText(tokStart)
+			st = stScriptEscaped // reconsume
+		case stScriptDoubleEscapeStart:
+			switch {
+			case isASCIIAlpha(c):
+				tempBuf = append(tempBuf, lower(c))
+				addText(i)
+				i++
+			case isSpace(c), c == '/', c == '>':
+				addText(i)
+				if string(tempBuf) == "script" {
+					st = stScriptDoubleEscaped
+				} else {
+					st = stScriptEscaped
+				}
+				i++
+			default:
+				st = stScriptEscaped // reconsume
+			}
+		case stScriptDoubleEscaped:
+			switch c {
+			case '-':
+				addText(i)
+				st = stScriptDoubleEscapedDash
+				i++
+			case '<':
+				addText(i)
+				st = stScriptDoubleEscapedLT
+				i++
+			default:
+				addText(i)
+				i++
+			}
+		case stScriptDoubleEscapedDash:
+			switch c {
+			case '-':
+				addText(i)
+				st = stScriptDoubleEscapedDashDash
+				i++
+			case '<':
+				addText(i)
+				st = stScriptDoubleEscapedLT
+				i++
+			default:
+				addText(i)
+				st = stScriptDoubleEscaped
+				i++
+			}
+		case stScriptDoubleEscapedDashDash:
+			switch c {
+			case '-':
+				addText(i)
+				i++
+			case '<':
+				addText(i)
+				st = stScriptDoubleEscapedLT
+				i++
+			case '>':
+				addText(i)
+				st = stScriptData
+				i++
+			default:
+				addText(i)
+				st = stScriptDoubleEscaped
+				i++
+			}
+		case stScriptDoubleEscapedLT:
+			if c == '/' {
+				addText(i)
+				tempBuf = tempBuf[:0]
+				st = stScriptDoubleEscapeEnd
+				i++
+			} else {
+				st = stScriptDoubleEscaped // reconsume
+			}
+		case stScriptDoubleEscapeEnd:
+			switch {
+			case isASCIIAlpha(c):
+				tempBuf = append(tempBuf, lower(c))
+				addText(i)
+				i++
+			case isSpace(c), c == '/', c == '>':
+				addText(i)
+				if string(tempBuf) == "script" {
+					st = stScriptEscaped
+				} else {
+					st = stScriptDoubleEscaped
+				}
+				i++
+			default:
+				st = stScriptDoubleEscaped // reconsume
+			}
+		}
+	}
+
+	// EOF handling per Section 13.2.5.
+	switch st {
+	case stTagOpen, stEndTagOpen,
+		stRCDATALT, stRCDATAEndTagOpen, stRCDATAEndTagName,
+		stRAWTEXTLT, stRAWTEXTEndTagOpen, stRAWTEXTEndTagName,
+		stScriptLT, stScriptEndTagOpen, stScriptEndTagName,
+		stScriptEscapedLT, stScriptEscapedEndTagOpen, stScriptEscapedEndTagName:
+		addText(tokStart)
+		flushText(len(d))
+	case stData, stPLAINTEXT, stRCDATA, stRAWTEXT, stScriptData,
+		stScriptEscapeStart, stScriptEscapeStartDash,
+		stScriptEscaped, stScriptEscapedDash, stScriptEscapedDashDash,
+		stScriptDoubleEscapeStart,
+		stScriptDoubleEscaped, stScriptDoubleEscapedDash, stScriptDoubleEscapedDashDash,
+		stScriptDoubleEscapedLT, stScriptDoubleEscapeEnd:
+		flushText(len(d))
+	case stBogusComment, stMarkupDeclOpen,
+		stCommentStart, stCommentStartDash, stComment,
+		stCommentLT, stCommentLTBang, stCommentLTBangDash, stCommentLTBangDashDash,
+		stCommentEndDash, stCommentEnd, stCommentEndBang:
+		flushText(tokStart)
+		out = append(out, whatwgTok{htmlComment, tokStart, len(d)})
+	case stDOCTYPE:
+		flushText(tokStart)
+		out = append(out, whatwgTok{htmlDoctype, tokStart, len(d)})
+	case stTagName, stBeforeAttrName, stAttrName, stAfterAttrName,
+		stBeforeAttrVal, stAttrValDQ, stAttrValSQ, stAttrValUQ,
+		stAfterAttrValQ, stSelfClosing:
+		// eof-in-tag: pending text before "<" was already flushed; incomplete tag is dropped.
+	}
+	return out
+}
+
 func TestHTMLScannerEdges(t *testing.T) {
 	for _, in := range []string{
 		"", "<", "</", "<!", "<?", "</>", "<!-->x", "<!--->x", "<!---->x", "<!--!>x", "<!---!>x", "<!----!>x",
 		"<!--a--!>x", "<!--a--!!>x", "<!--a--!-->x", "<!--a--!->x", "<!--a--!--!>x",
-		"<!doctype>", "<!DOCTYPE html>", "<!DOCTYPEhtml>", "<!DOCTYPE html SYSTEM \"a>b\">x", "<!doctyp>", "<!doctype",
-		"<a/>", "<a / >", "<a /b=\">\">x>", "<a a /b=\">\">x>", "<a a / =\"x>y\">z>", "<a =\"x>y\">z>", "<a b=\"c\"=\">\">x>", "<a x=>",
+		"<!--<!-->x", "<!--<!--!>x", "<!--<!->x-->y", "<!--a---!>x",
+		"<!doctype>", "<!DOCTYPE html>", "<!DOCTYPEhtml>", "<!DOCTYPE/a>x", "<!DOCTYPE\"a\">x", "<!DOCTYPE html SYSTEM \"a>b\">x", "<!doctyp>", "<!doctype",
+		"<![CDATA[a>b]]>x",
+		"<a/>", "<a / >", "<a=\"x>y\">z>", "</a=\"x>y\">z>", "<a x=b\"c>d\">", "</a b=\">\">x>", "<a /b=\">\">x>", "<a a /b=\">\">x>", "<a a / =\"x>y\">z>", "<a =\"x>y\">z>", "<a b=\"c\"=\">\">x>", "<a x=>",
 		"<script><!--></script><p>",
 		"<script><!---></script><p>",
+		"<script><!----!><?<script></script></script><p>",
+		"<script><!----!><!x<script></script></script><p>",
+		"<script><!----!><1<script></script></script><p>",
 		"<script><!--<<script></script></script><p>",
 		"<script><!-- < <script></script></script><p>",
 		"<script><!--<!<script></script></script><p>",
 		"<script><!--<--></script><p>",
+		"<script><!--<SCRIPT></script></SCRIPT><p>",
+		"<script><!--<script-->x</script><p>",
+		"<script><!--<script<script></script></script><p>",
 		"<script><!--</<script></script></script><p>",
 		"<script><!--</s<script></script></script><p>",
 		"<script><!--<s<script></script></script><p>",
@@ -109,7 +1020,7 @@ func FuzzHTMLScanner(f *testing.F) {
 }
 
 func TestHTMLScannerRandom(t *testing.T) {
-	pieces := strings.Split(`<|>|/|=|"|'| |-|--|!|<!|<!--|-->|--!>|?|</|<script|<script>|</script>|</script |script|<style>|</style>|</sty|</STYLE/|<title>|</title>|<noscript>|</noscript>|<textarea x>|</textarea>|<plaintext>|<xmp/>|</xmp>|<noembed>|</noembed>|<noframes>|</noframes>|a|x=|<a|<p b=c>|<!DOCTYPE|<!doctype html>|<!doc|&|`+"\n|\r|\f|ä|<iframe>|</iframe>", "|")
+	pieces := strings.Split(`<|>|/|=|"|'| |-|--|!|<!|<!--|-->|--!>|<!----!>|<?|<1|?|</|<script|<script>|<SCRIPT>|</script>|</SCRIPT>|</script |script|<style>|</style>|</sty|</STYLE/|<title>|</title>|<noscript>|</noscript>|<textarea x>|</textarea>|<plaintext>|<xmp/>|</xmp>|<noembed>|</noembed>|<noframes>|</noframes>|a|x=|<a|</a|<p b=c>|<!DOCTYPE|<!doctype html>|<!DOCTYPE/a>|<!doc|<![CDATA[|]]>|&|`+"\n|\r|\f|ä|<iframe>|</iframe>", "|")
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 250_000 {
 		var b strings.Builder

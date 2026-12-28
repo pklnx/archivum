@@ -538,6 +538,15 @@ func rawRuleContextCases() []rawRuleCase {
 			out = append(out, rawRuleCase{a.kind, a.in, false})
 		}
 	}
+	for _, r := range []struct{ kind, in string }{
+		{"escaped script lt question", `<script><!----!><?<script></script><!--</script>` + rawRuleSampleCSS + `-->`},
+		{"escaped script lt bang", `<script><!----!><!x<script></script><!--</script>` + rawRuleSampleCSS + `-->`},
+		{"escaped script lt digit", `<script><!--<1<script>--!></script><!--</script>` + rawRuleSampleCSS + `-->`},
+		{"escaped script style", `<script><!----!><?<script></script><!--</script><style>p{mask-image:url(https://images.example/m)}</style><p>x</p>-->`},
+	} {
+		out = append(out, rawRuleCase{r.kind, r.in, true})
+	}
+	out = append(out, rawRuleCase{"escaped script comparison", "<script><!--\nif (a < 2) { a = 1; }\n//--></script><p>x</p>", false})
 	return out
 }
 
@@ -555,29 +564,6 @@ func TestRawTextRuleContexts(t *testing.T) {
 	}
 }
 
-// allTextReadsAsMarkup walks doc with x/net/html's Tokenizer (<noscript> as
-// markup) and reports whether readsAsText accepts every text token.
-func allTextReadsAsMarkup(doc string) bool {
-	z := html.NewTokenizer(strings.NewReader(doc))
-	for off := 0; ; {
-		tt := z.Next()
-		n := len(z.Raw())
-		switch tt {
-		case html.ErrorToken:
-			return true
-		case html.StartTagToken, html.SelfClosingTagToken:
-			if name, _ := z.TagName(); string(name) == "noscript" {
-				z.NextIsNotRawText()
-			}
-		case html.TextToken:
-			if !readsAsText(doc[off:], n) {
-				return false
-			}
-		}
-		off += n
-	}
-}
-
 // Each step of cssCouldFetch enforces the raw text rule on its own, so a
 // fault in one cannot hide behind the other.
 func TestRawTextRuleSteps(t *testing.T) {
@@ -587,9 +573,18 @@ func TestRawTextRuleSteps(t *testing.T) {
 		if got := plainMarkup(served); got != wantOK {
 			t.Errorf("plainMarkup(%s %q) = %v, want %v", c.name, c.in, got, wantOK)
 		}
-		if got := allTextReadsAsMarkup(served); got != wantOK {
-			t.Errorf("readsAsText(%s %q) = %v, want %v", c.name, c.in, got, wantOK)
+		if got := !tokenizerCouldFetch(served); got != wantOK {
+			t.Errorf("tokenizerCouldFetch(%s %q) = %v, want %v", c.name, c.in, !got, !wantOK)
 		}
+	}
+	// A script whose full text under 13.2.5.23 is three complete comments
+	// passes plainMarkup, and tokenizerCouldFetch still refuses it.
+	disagree := neutralizeCSS(neutralizeHTML(withPreamble(`<script><!----!><? <script><!--</script>--></script>`), testAppHosts))
+	if !plainMarkup(disagree) {
+		t.Fatal("expected plainMarkup to accept three complete comments")
+	}
+	if !tokenizerCouldFetch(disagree) || remoteImagesRefusal(disagree) != "css" {
+		t.Fatal("expected tokenizer disagreement to refuse remote images")
 	}
 }
 
@@ -725,6 +720,11 @@ div.WordSection1 {page:WordSection1;}
 		{"script/JSON-LD escaped HTML", page("News", `<script type="application/ld+json">{"@type":"JobPosting","description":"\u003cp\u003eWe hire\u003c/p\u003e"}</script>`, ""), ""},
 		{"script/tracking snippet", page("News", `<script>(function(w,d){for(var i=0;i<3;i++){var s=d.createElement('script');s.src='https://track.example/t.js';d.head.appendChild(s)}})(window,document);</script>`, ""), ""},
 		{"script/comment wrapped", page("News", "<script type=\"text/javascript\"><!--\nvar a=1;\n//--></script>", ""), ""},
+		{"script/comment wrapped comparison", page("News", "<script><!--\nif (a < 2 && b < c[0]) { a = 1; }\n//--></script>", ""), ""},
+		{"script/document.write comment wrapped", page("News", "", "<script><!--\ndocument.write('<img src=\"https://track.example/p.gif\">');\n//--></script>"), ""},
+		{"script/document.write script comment wrapped", page("News", "", "<script><!--\ndocument.write('<script></script>');\n//--></script>"), ""},
+		{"script/document.write html comment", page("News", "", `<script>document.write('<!-- banner -->')</script>`), ""},
+		{"script/document.write js comment tag", page("News", "", `<script>/* banner */ document.write('<img src="https://track.example/p.gif">')</script>`), "css"},
 		{"script/document.write tag", page("News", "", `<script>document.write('<img src="https://track.example/p.gif">')</script>`), "css"},
 		{"script/external", page("News", `<script src="https://cdn.example/a.js"></script>`, ""), ""},
 		// Other shapes.
@@ -805,6 +805,9 @@ func TestRemoteImagesDeepCSS(t *testing.T) {
 	closeDeep := strings.Repeat("</div>", 600)
 	if !cssCouldFetch(deep + `<p style="background:url(https://images.example/a)">x</p>` + closeDeep) {
 		t.Error("deep style attribute not detected")
+	}
+	if !cssCouldFetch(`<p class="a" style="background:url(https://images.example/a)">x</p>`) {
+		t.Error("second attribute style not detected")
 	}
 	if !cssCouldFetch(deep + `<style>.a{background:url(https://images.example/a)}</style>` + closeDeep) {
 		t.Error("deep <style> element not detected")
