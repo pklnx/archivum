@@ -425,54 +425,146 @@ func TestReceiveVerifyBetweenPutAndCommit(t *testing.T) {
 	f.assertFilesPresent()
 }
 
-// verify --fix-orphans running again and again next to deliveries never
-// moves the file of a committed message.
+// verify --fix-orphans running next to deliveries never moves the file of
+// a committed message, and retries are not starved.
+//
+// Even deliveries pause between Put and ReceiveMessage until verify
+// reports their file as an orphan, proving that a concurrent verify move
+// cannot leave a committed row without its file; their retry runs with
+// verify idle. Odd deliveries start verify at Data without pausing,
+// exercising free interleaving where a delivery can commit during a verify
+// run; their overlap is not asserted.
 func TestReceiveAlongsideVerify(t *testing.T) {
-	f := newFixture(t, nil)
+	const (
+		deliveries      = 30
+		gatedDeliveries = deliveries / 2
+	)
+	var (
+		sig                                       testwait.Signal
+		requested, completed, orphanRun, overlaps atomic.Int64
+		verifyStopped, trigger, gated             atomic.Bool
+	)
 	ctx, cancel := context.WithCancel(context.Background())
+	f := newFixture(t, func(s *Server) {
+		s.beforeData = func() {
+			if trigger.Load() && !gated.Load() {
+				requested.Add(1)
+				sig.Notify()
+			}
+		}
+		s.receive = func(actx context.Context, account int64, meta store.MessageMeta, env store.Envelope, fileExists func() bool) (store.ReceiveResult, error) {
+			if trigger.Load() && gated.Load() {
+				target := requested.Add(1)
+				sig.Notify()
+				timer := time.NewTimer(testwait.Limit(t))
+				defer timer.Stop()
+				for {
+					woken := sig.C()
+					done := completed.Load() >= target // before orphanRun: a finished run has stored its finding
+					if orphanRun.Load() >= target {
+						overlaps.Add(1)
+						break
+					}
+					if done {
+						t.Errorf("verify run %d finished without reporting an orphan", target)
+						break
+					}
+					if verifyStopped.Load() {
+						return store.ReceiveResult{}, errors.New("verify stopped")
+					}
+					select {
+					case <-woken:
+					case <-ctx.Done():
+						return store.ReceiveResult{}, ctx.Err()
+					case <-actx.Done():
+						return store.ReceiveResult{}, actx.Err()
+					case <-timer.C:
+						t.Errorf("timed out waiting for verify run %d", target)
+						return store.ReceiveResult{}, context.DeadlineExceeded
+					}
+				}
+			}
+			return s.Store.ReceiveMessage(actx, account, meta, env, fileExists)
+		}
+	})
 	var wg sync.WaitGroup
 	// Stop verify before the test's directories go, also on failure.
 	defer func() {
 		cancel()
+		sig.Notify()
 		wg.Wait()
 	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		var n atomic.Int64
-		for ctx.Err() == nil {
-			// verify runs again and again, but not without a pause: back to
-			// back, it could catch every retry between Put and commit. A
-			// deliberate pace, not a wait for a state.
-			time.Sleep(20 * time.Millisecond)
-			// A new orphans/ directory per run: runs within one second
-			// would otherwise share it.
-			now := time.Unix(1_800_000_000+n.Add(1), 0)
-			_, err := archive.Verify(ctx, f.st, f.srv.Blobs, archive.VerifyOptions{
-				FixOrphans: true, LockTimeout: time.Second, Logger: f.srv.Logger, Now: func() time.Time { return now },
-			})
-			if err != nil && ctx.Err() == nil {
-				t.Errorf("verify: %v", err)
+	wg.Go(func() {
+		defer func() {
+			verifyStopped.Store(true)
+			sig.Notify()
+		}()
+		for {
+			woken := sig.C()
+			if ctx.Err() != nil {
 				return
 			}
+			if completed.Load() >= requested.Load() {
+				select {
+				case <-woken:
+				case <-ctx.Done():
+				}
+				continue
+			}
+			n := completed.Load() + 1
+			// A new orphans/ directory per run: runs within one second
+			// would otherwise share it.
+			now := time.Unix(1_800_000_000+n, 0)
+			_, err := archive.Verify(ctx, f.st, f.srv.Blobs, archive.VerifyOptions{
+				FixOrphans:  true,
+				LockTimeout: 100 * time.Millisecond,
+				Logger:      f.srv.Logger,
+				Now:         func() time.Time { return now },
+				OnFinding: func(g archive.Finding) {
+					if g.Kind == archive.FindingOrphan {
+						orphanRun.Store(n)
+						sig.Notify()
+					}
+				},
+			})
+			if err != nil {
+				if ctx.Err() == nil {
+					t.Errorf("verify: %v", err)
+				}
+				return
+			}
+			completed.Add(1)
+			sig.Notify()
 		}
-	}()
-	for i := range 30 {
+	})
+	for i := range deliveries {
 		subject := fmt.Sprintf("wallaby%d", i)
 		for attempt := 0; ; attempt++ {
+			gated.Store(i%2 == 0)
+			trigger.Store(attempt == 0)
 			err := f.send("sender@example.com", []string{"archive@archive.test"}, message(subject))
+			testwait.Until(t, &sig, "verify to finish", func() bool {
+				return completed.Load() >= requested.Load() || verifyStopped.Load()
+			})
+			if verifyStopped.Load() {
+				t.Fatal("verify stopped")
+			}
 			if err == nil {
 				break
 			}
-			// Like Postfix: a 451 is delivered again.
-			if code(err) != 451 || attempt == 10 {
-				t.Fatalf("delivery %d: %v", i, err)
+			// Like Postfix: a 451 is delivered again; the retry runs with verify idle.
+			if code(err) != 451 || attempt > 0 {
+				t.Fatalf("delivery %d attempt %d: %v", i, attempt, err)
 			}
 		}
 	}
 	cancel()
+	sig.Notify()
 	wg.Wait()
 	f.assertFilesPresent()
+	if got := overlaps.Load(); got != gatedDeliveries {
+		t.Errorf("gated overlaps = %d, want %d", got, gatedDeliveries)
+	}
 }
 
 // assertFilesPresent checks that every message row has its file.
