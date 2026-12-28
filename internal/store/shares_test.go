@@ -433,17 +433,10 @@ func TestShareKeepsEnvelopes(t *testing.T) {
 		want int
 	}{{f.alice, 1}, {f.bob, 0}} {
 		sc := storetest.Viewer(t, f.st, c.u.ID)
-		for _, few := range []bool{true, false} {
-			restore := func() {}
-			if !few {
-				restore = store.SetMaxEnvelopeMatches(0)
-			}
-			rows, err := f.st.SearchMessages(f.ctx, store.SearchFilter{Scope: sc, To: "hidden-bcc", Limit: 50})
-			threads, terr := f.st.SearchThreads(f.ctx, store.SearchFilter{Scope: sc, To: "hidden-bcc", Limit: 50})
-			restore()
-			if err != nil || terr != nil || len(rows) != c.want || len(threads) != c.want {
-				t.Errorf("%s few=%v: to:hidden-bcc gives %d rows, %d threads (%v %v), want %d", c.u.Name, few, len(rows), len(threads), err, terr, c.want)
-			}
+		rows, err := f.st.SearchMessages(f.ctx, store.SearchFilter{Scope: sc, To: "hidden-bcc", Limit: 50})
+		threads, terr := f.st.SearchThreads(f.ctx, store.SearchFilter{Scope: sc, To: "hidden-bcc", Limit: 50})
+		if err != nil || terr != nil || len(rows) != c.want || len(threads) != c.want {
+			t.Errorf("%s: to:hidden-bcc gives %d rows, %d threads (%v %v), want %d", c.u.Name, len(rows), len(threads), err, terr, c.want)
 		}
 		d, err := f.st.GetMessageDetail(f.ctx, sc, meta.SHA256)
 		if err != nil || len(d.Locations) != 1 {

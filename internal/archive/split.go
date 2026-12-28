@@ -202,9 +202,11 @@ func continueWith(v any) error {
 
 // split is the handler of store.JobStoreSplit: it walks the rows of
 // retired stores by seq and gives every further holder of a row a copy of
-// its own (store.SettleRow). A pass that deferred rows waits and starts
-// again from the first of them; a pass that skipped none ends the run
-// once no row of a retired store has more than one holding.
+// its own (store.SettleRow); a row with one holder is assigned to it for
+// the search (store.AssignSearchStore). A pass that deferred rows waits and
+// starts again from the first of them; a pass that skipped none ends the
+// run once no row of a retired store has more than one holding or is not
+// assigned to its holder (store.SplitPending).
 func (x *StoreSplitter) split(ctx context.Context, j jobs.Job) error {
 	var c splitCursor
 	if err := parsePayload(j.Payload, &c); err != nil {
@@ -255,6 +257,10 @@ func (x *StoreSplitter) split(ctx context.Context, j jobs.Job) error {
 				}
 			case len(res.Copies) > 0:
 				c.Copied = true
+			}
+		} else if r.Unassigned {
+			if err := x.Store.AssignSearchStore(ctx, r.Key); err != nil {
+				return err
 			}
 		}
 		c.After = r.Seq

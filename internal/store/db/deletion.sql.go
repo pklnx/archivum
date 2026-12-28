@@ -619,7 +619,7 @@ HAVING bool_and(location_retain_until(l.folder_id, m.sent_at, l.internal_date, m
 // The period gets a day at each end, because zone names in a Date header
 // are read as UTC, and a message without a readable Date is inside. The
 // database trigger (message_locations_retention_guard) still checks the
-// stored matches, a subset of this rule. Reads (search.sql, gobd.sql)
+// stored matches, a subset of this rule. Reads (text_search.sql, gobd.sql)
 // follow the matches.
 func (q *Queries) InsertDeletionCandidates(ctx context.Context, runID int64) (int64, error) {
 	result, err := q.db.Exec(ctx, insertDeletionCandidates, runID)

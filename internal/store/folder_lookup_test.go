@@ -104,8 +104,8 @@ func newFolderWorld(t *testing.T, c folderSetup) *folderWorld {
 		UNION ALL SELECT 'popular', a, f FROM (VALUES ('own1', 'f1'), ('own1', 'f2'), ('own2', 'f1'), ('mate', 'f1'), ('free', 'f1')) x (a, f) ` +
 		fmt.Sprintf(elsewhere, "popular", "foreign"))
 	w.exec(`SET session_replication_role = replica`)
-	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys)
-		SELECT id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-01', '{b@example.com}' FROM message_locations`)
+	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys, account_id)
+		SELECT l.id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-01', '{b@example.com}', f.account_id FROM message_locations l JOIN folders f ON f.id = l.folder_id`)
 	w.exec(`RESET session_replication_role`)
 	if !c.tiny {
 		w.deepenFolderIndex()
@@ -730,8 +730,8 @@ func TestFolderLookupAnswers(t *testing.T) {
 		w.exec(`INSERT INTO message_locations (id, message_sha256, store_id, folder_id, uidvalidity, uid) VALUES ($1, $2, $3, $4, 1, $1)`,
 			1000000+i, namedHash("several"), w.stores["own1"], w.folder)
 	}
-	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, addr_keys) SELECT id, 'a@example.com', '{b@example.com}', 'b@example.com', '{b@example.com}'
-		FROM message_locations WHERE message_sha256 = $1 AND id > 1000001`, namedHash("several"))
+	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, addr_keys, account_id) SELECT l.id, 'a@example.com', '{b@example.com}', 'b@example.com', '{b@example.com}', f.account_id
+		FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_sha256 = $1 AND l.id > 1000001`, namedHash("several"))
 	w.exec(`RESET session_replication_role`)
 
 	answer := func(tx pgx.Tx, sql string, args ...any) []string {

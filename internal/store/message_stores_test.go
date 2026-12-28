@@ -390,7 +390,7 @@ func (f *copiesFixture) admin(hold int64) adminView {
 // accounts): no duplicate, and no location outside the scope. Counter-
 // proof: drop the condition that collapses the copies of a hash (the NOT
 // EXISTS on a scope location in a lower store) from the list's filters in
-// search.sql, and List has m twice.
+// text_search.sql, and List has m twice.
 func TestReadsWithCopies(t *testing.T) {
 	f := newCopiesFixture(t)
 	// The hold matches m in every account, and its period keeps m from the

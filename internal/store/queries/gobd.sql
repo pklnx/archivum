@@ -1,7 +1,7 @@
 -- GoBD export (#394, part 2). Every query but GoBDNewMessages runs in the
 -- export's repeatable read snapshot (store.GoBDSnapshot). The selection
 -- predicate is the one of a store.Scope (accounts, the folder pairs of
--- scope_folder_granted and the period, as in search.sql), plus the
+-- scope_folder_granted and the period, as in text_search.sql), plus the
 -- location cutoff of a resumed export and, for an export by legal hold,
 -- the hold.
 

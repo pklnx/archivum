@@ -120,6 +120,35 @@ func (q *Queries) AddSplitState(ctx context.Context, arg AddSplitStateParams) er
 	return err
 }
 
+const assignSearchStore = `-- name: AssignSearchStore :execrows
+UPDATE messages m SET search_store = h.store_id
+FROM store_holdings h
+WHERE m.store_id = $1 AND m.sha256 = $2::bpchar
+  AND h.row_store_id = m.store_id AND h.sha256 = m.sha256
+  AND m.search_store IS DISTINCT FROM h.store_id
+  AND EXISTS (SELECT 1 FROM message_stores r WHERE r.id = m.store_id AND r.retired_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM store_holdings o
+                  WHERE o.row_store_id = m.store_id AND o.sha256 = m.sha256 AND o.store_id <> h.store_id)
+`
+
+type AssignSearchStoreParams struct {
+	StoreID int64
+	Sha256  string
+}
+
+// Gives a row of a retired store to the one store that holds it: its
+// search keys begin with that store from now on, so that only a search in
+// it reads them (00064; the triggers carry the value to the attachment
+// texts and the holding). Nothing with more or fewer holders. The caller
+// has locked the row (LockSplitRow), so no holding is added meanwhile.
+func (q *Queries) AssignSearchStore(ctx context.Context, arg AssignSearchStoreParams) (int64, error) {
+	result, err := q.db.Exec(ctx, assignSearchStore, arg.StoreID, arg.Sha256)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const choiceEstimate = `-- name: ChoiceEstimate :one
 WITH held AS (
     SELECT l.store_id, l.message_sha256, count(DISTINCT a.id) AS accounts
@@ -786,13 +815,16 @@ func (q *Queries) SplitGroups(ctx context.Context) ([]SplitGroupsRow, error) {
 
 const splitPending = `-- name: SplitPending :one
 SELECT EXISTS (
-    SELECT 1 FROM store_holdings a
-    JOIN message_stores r ON r.id = a.row_store_id AND r.retired_at IS NOT NULL
-    JOIN store_holdings b ON b.row_store_id = a.row_store_id AND b.sha256 = a.sha256 AND b.store_id > a.store_id)::boolean
+    SELECT 1 FROM store_holdings h
+    JOIN message_stores r ON r.id = h.row_store_id AND r.retired_at IS NOT NULL
+    WHERE h.search_store <> h.store_id)::boolean
 `
 
-// Whether a row of a retired store has more than one holding: the split has work. It stops
-// at the first such row.
+// Whether a store holds a row of a retired store whose search keys do not
+// begin with it (00064): the split has work. That is so for every row with
+// more than one holding, since a row has one search_store, and for a row
+// with one holding that is not assigned to its holder yet. Read through
+// store_holdings_search_idx, up to the first such row.
 func (q *Queries) SplitPending(ctx context.Context) (bool, error) {
 	row := q.db.QueryRow(ctx, splitPending)
 	var column_1 bool
@@ -829,8 +861,11 @@ func (q *Queries) SplitRowDeferred(ctx context.Context, arg SplitRowDeferredPara
 
 const splitRows = `-- name: SplitRows :many
 SELECT m.seq, m.store_id, m.sha256::text AS sha256, m.size,
-       (SELECT count(*) FROM store_holdings h WHERE h.row_store_id = m.store_id AND h.sha256 = m.sha256)::int AS holders
+       h.holders::int AS holders, h.unassigned::boolean AS unassigned
 FROM messages m
+CROSS JOIN LATERAL (
+    SELECT count(*) AS holders, coalesce(bool_or(x.search_store <> x.store_id), false) AS unassigned
+    FROM store_holdings x WHERE x.row_store_id = m.store_id AND x.sha256 = m.sha256) h
 WHERE m.store_id IN (SELECT s.id FROM message_stores s WHERE s.retired_at IS NOT NULL)
   AND m.seq > $1::bigint
 ORDER BY m.seq
@@ -843,16 +878,18 @@ type SplitRowsParams struct {
 }
 
 type SplitRowsRow struct {
-	Seq     int64
-	StoreID int64
-	Sha256  string
-	Size    int64
-	Holders int32
+	Seq        int64
+	StoreID    int64
+	Sha256     string
+	Size       int64
+	Holders    int32
+	Unassigned bool
 }
 
 // One batch of the rows of retired stores, by seq after the cursor, with
-// the number of stores that hold each: one probe of store_holdings_row_idx
-// per row.
+// the number of stores that hold each, and whether a holder's store is not
+// the one the row's search keys begin with (AssignSearchStore): one probe
+// of store_holdings_row_idx per row.
 func (q *Queries) SplitRows(ctx context.Context, arg SplitRowsParams) ([]SplitRowsRow, error) {
 	rows, err := q.db.Query(ctx, splitRows, arg.AfterSeq, arg.RowLimit)
 	if err != nil {
@@ -868,6 +905,7 @@ func (q *Queries) SplitRows(ctx context.Context, arg SplitRowsParams) ([]SplitRo
 			&i.Sha256,
 			&i.Size,
 			&i.Holders,
+			&i.Unassigned,
 		); err != nil {
 			return nil, err
 		}

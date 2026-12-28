@@ -391,24 +391,29 @@ func TestPagination(t *testing.T) {
 func TestBadRequests(t *testing.T) {
 	f := newAPIFixture(t)
 	for path, want := range map[string]int{
-		"/api/messages?limit=0":                                         400,
-		"/api/messages?limit=1000":                                      400,
-		"/api/messages?after=yesterday":                                 400,
-		"/api/messages?after=2026-10-08&before=2026-10-07":              400,
-		"/api/messages?after=2026-10-07&before=2026-10-07":              200, // empty range
-		"/api/messages?after=2026-10-07T00:00:00%2B02:00":               200, // offset, '+' encoded
-		"/api/messages?after=2026-10-07T00:00:00+02:00":                 400, // a raw '+' is a space
-		"/api/messages?has=pdf":                                         400,
-		"/api/messages?to=" + strings.Repeat("a", 201):                  400,
-		"/api/messages?from=" + strings.Repeat("a", 201):                400,
-		"/api/messages?attachment=" + strings.Repeat("a", 201):          400,
-		"/api/messages?to=" + url.QueryEscape(strings.Repeat("ä", 200)): 200, // characters, not bytes
-		"/api/messages?cursor=garbage":                                  400,
-		"/api/messages/not-a-sha":                                       400,
-		"/api/messages/" + strings.Repeat("0", 64):                      404,
-		"/api/messages/" + f.ids["rich"] + "/parts/x":                   400,
-		"/api/messages/" + f.ids["rich"] + "/parts/9":                   404,
-		"/api/messages/" + f.ids["invoice"] + "/html":                   404, // plain text only
+		"/api/messages?limit=0":                                                 400,
+		"/api/messages?limit=1000":                                              400,
+		"/api/messages?after=yesterday":                                         400,
+		"/api/messages?after=2026-10-08&before=2026-10-07":                      400,
+		"/api/messages?after=2026-10-07&before=2026-10-07":                      200, // empty range
+		"/api/messages?after=2026-10-07T00:00:00%2B02:00":                       200, // offset, '+' encoded
+		"/api/messages?after=2026-10-07T00:00:00+02:00":                         400, // a raw '+' is a space
+		"/api/messages?has=pdf":                                                 400,
+		"/api/messages?to=" + strings.Repeat("a", 201):                          400,
+		"/api/messages?from=" + strings.Repeat("a", 201):                        400,
+		"/api/messages?attachment=" + strings.Repeat("a", 201):                  400,
+		"/api/messages?to=" + url.QueryEscape(strings.Repeat("ä", 200)):         200, // characters, not bytes
+		"/api/messages?q=" + url.QueryEscape(strings.Repeat("ä", 1000)):         200, // characters, not bytes
+		"/api/messages?q=" + url.QueryEscape(strings.Repeat("ä", 1001)):         400,
+		"/api/messages?group=1&q=" + url.QueryEscape(strings.Repeat("ä ", 500)): 200,
+		"/api/messages?group=1&q=" + strings.Repeat("a+", 500) + "a":            400,
+		"/api/messages?q=" + url.QueryEscape(strings.Repeat("漢", 1000)):         200,
+		"/api/messages?cursor=garbage":                                          400,
+		"/api/messages/not-a-sha":                                               400,
+		"/api/messages/" + strings.Repeat("0", 64):                              404,
+		"/api/messages/" + f.ids["rich"] + "/parts/x":                           400,
+		"/api/messages/" + f.ids["rich"] + "/parts/9":                           404,
+		"/api/messages/" + f.ids["invoice"] + "/html":                           404, // plain text only
 	} {
 		if resp := f.get(path); resp.StatusCode != want {
 			t.Errorf("GET %s: status %d, want %d", path, resp.StatusCode, want)

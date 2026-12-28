@@ -38,7 +38,9 @@ var offlineWriters = map[string][]string{
 	"switch of content encryption: no entry for texts, a new envelope value (TestOfflineTextTags, TestOfflineSwitchEnvelopes)": {
 		"SealMessageRow", "UnsealMessageRow", "SealAttachmentText", "UnsealAttachmentText",
 	},
-	"not delivered: the attestation number, the derived address keys": {"RenumberMessages", "SetEnvelopeAddressKeys"},
+	"not delivered: the attestation number, the derived address keys, the store a search finds a row by": {
+		"RenumberMessages", "SetEnvelopeAddressKeys", "AssignSearchStore",
+	},
 }
 
 // TestOfflineWriters: every query that writes the five tables is listed

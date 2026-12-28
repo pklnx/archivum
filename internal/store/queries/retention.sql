@@ -188,29 +188,58 @@ LIMIT @row_limit;
 -- negation (#22): the message's own tokens, or those of a sealed
 -- attachment text with text that a location of the store's account shows
 -- (attachment_text_ok), as MatchSealedHolds' token arms would match them.
--- One lookup of messages_tokens_idx and attachment_texts_tokens_idx per
--- hold and key for the whole pass, so the pass never reads a row's tokens
--- for such a query: a query over tokens without weights or phrases needs
--- no recheck. It runs after LocalTokenLookup, and the key and store
--- conditions are written as expressions (+ 0), since the planner, which
--- cannot estimate a token's frequency well, would otherwise walk
--- messages_crypt_key_idx and read every row's tokens (about 8 times as
--- slow for a word in every message, measured). A message can come twice.
+-- One lookup of messages_keys_idx and attachment_texts_keys_idx per hold,
+-- key and store for the whole pass, with the query over that store's
+-- search keys (key_queries, one per store), so the pass never reads a
+-- row's tokens for such a query: a query over keys without weights or
+-- phrases needs no recheck. Only the rows whose keys were too large for the
+-- index (large_queries, the key "!" of each store) are compared with
+-- @query. OFFSET 0 lets the planner choose no other index. Runs after
+-- LocalSearch, which has room for an exact bitmap of a word in a million
+-- rows. A message can come twice.
 SELECT m.store_id, decode(m.sha256, 'hex')::bytea AS sha
-FROM messages m
-WHERE m.crypt_version > 0 AND m.tokens @@ CAST(@query::text AS tsquery) AND m.crypt_key_id + 0 = @key_id::smallint
-  AND m.store_id + 0 = ANY (@store_ids::bigint[])
+FROM unnest(@key_queries::text[]) AS q (keys)
+CROSS JOIN LATERAL (
+    SELECT mm.store_id, mm.sha256, mm.crypt_version, mm.crypt_key_id FROM messages mm
+    WHERE message_search_keys(coalesce(mm.search_store, mm.store_id), mm.search, mm.subject, mm.from_addr,
+                              coalesce(mm.to_addr, '') || E'\n' || coalesce(mm.cc_addr, ''), mm.attachment_names, mm.tokens) @@ q.keys::tsquery
+    OFFSET 0) m
+WHERE m.crypt_version > 0 AND m.crypt_key_id = @key_id::smallint AND m.store_id = ANY (@store_ids::bigint[])
+UNION ALL
+SELECT m.store_id, decode(m.sha256, 'hex')::bytea
+FROM unnest(@large_queries::text[]) AS q (large)
+CROSS JOIN LATERAL (
+    SELECT mm.store_id, mm.sha256, mm.crypt_version, mm.crypt_key_id, mm.tokens FROM messages mm
+    WHERE message_search_keys(coalesce(mm.search_store, mm.store_id), mm.search, mm.subject, mm.from_addr,
+                              coalesce(mm.to_addr, '') || E'\n' || coalesce(mm.cc_addr, ''), mm.attachment_names, mm.tokens) @@ q.large::tsquery
+    OFFSET 0) m
+WHERE m.crypt_version > 0 AND m.crypt_key_id = @key_id::smallint AND m.store_id = ANY (@store_ids::bigint[])
+  AND m.tokens @@ CAST(@query::text AS tsquery)
 UNION ALL
 SELECT ax.store_id, decode(ax.message_sha256, 'hex')::bytea
-FROM attachment_texts ax
+FROM (
+    SELECT a.store_id, a.message_sha256
+    FROM unnest(@key_queries::text[]) AS q (keys)
+    CROSS JOIN LATERAL (
+        SELECT aa.store_id, aa.message_sha256, aa.crypt_version, aa.crypt_key_id FROM attachment_texts aa
+        WHERE aa.status IN ('ok', 'truncated') AND attachment_search_keys(coalesce(aa.search_store, aa.store_id), aa.search, aa.tokens) @@ q.keys::tsquery
+        OFFSET 0) a
+    WHERE a.crypt_version > 0 AND a.crypt_key_id = @key_id::smallint
+    UNION ALL
+    SELECT a.store_id, a.message_sha256
+    FROM unnest(@large_queries::text[]) AS q (large)
+    CROSS JOIN LATERAL (
+        SELECT aa.store_id, aa.message_sha256, aa.crypt_version, aa.crypt_key_id, aa.tokens FROM attachment_texts aa
+        WHERE aa.status IN ('ok', 'truncated') AND attachment_search_keys(coalesce(aa.search_store, aa.store_id), aa.search, aa.tokens) @@ q.large::tsquery
+        OFFSET 0) a
+    WHERE a.crypt_version > 0 AND a.crypt_key_id = @key_id::smallint AND a.tokens @@ CAST(@query::text AS tsquery)
+) ax
 JOIN message_stores s ON s.id = ax.store_id
-WHERE ax.crypt_version > 0 AND ax.tokens @@ CAST(@query::text AS tsquery) AND ax.crypt_key_id + 0 = @key_id::smallint
-  AND ax.status IN ('ok', 'truncated') AND ax.store_id + 0 = ANY (@store_ids::bigint[])
+WHERE ax.store_id = ANY (@store_ids::bigint[])
   AND EXISTS (
-      SELECT 1 FROM message_locations al
-      JOIN folders af ON af.id = al.folder_id
-      WHERE al.message_sha256 = ax.message_sha256 AND al.store_id = ax.store_id AND al.attachment_text_ok
-        AND af.account_id = s.account_id);
+      SELECT 1 FROM (SELECT * FROM message_locations x WHERE x.message_sha256 = ax.message_sha256 AND x.store_id = ax.store_id OFFSET 0) al
+      CROSS JOIN LATERAL (SELECT * FROM folders fx WHERE fx.id = al.folder_id OFFSET 0) af
+      WHERE al.attachment_text_ok AND af.account_id = s.account_id);
 
 -- name: MatchSealedHolds :many
 -- Which rows of one batch of an account store each filter hold matches
@@ -298,13 +327,6 @@ WHERE (h.from_pattern = '' OR r.from_addr ILIKE h.from_pattern)
                                 WHERE texts.sha = r.sha AND ft.hold = h.id
                                   AND (ft.kind = 1 OR ft.kind = 2 AND texts.tokens @@ ft.query)))
 ORDER BY 1, 2;
-
--- name: LocalTokenLookup :exec
--- For the rest of the transaction, SealedHoldHits' plan: no JIT, no
--- sequential or plain index scan (so the bitmap scan of the GIN indexes
--- remains), and room for an exact bitmap of a word in a million rows.
-SELECT set_config('jit', 'off', true), set_config('enable_seqscan', 'off', true),
-       set_config('enable_indexscan', 'off', true), set_config('work_mem', '32MB', true);
 
 -- name: LocalMatchPlan :exec
 -- For the rest of the transaction, no JIT compilation: MatchSealedHolds'

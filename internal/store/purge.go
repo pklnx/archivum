@@ -738,7 +738,8 @@ func (s *Store) CheckPurgeHolds(ctx context.Context, purgeID int64) error {
 // (as PurgeBatch does; deleting the account would drop its rules), deletes
 // its folders and the account row with everything that belongs to it,
 // and marks the purge done. The account's name is free again. It requests
-// a usage snapshot (requestUsageRefresh). An audit entry from WithAudit in
+// a usage snapshot (requestUsageRefresh) and queues the split if it has
+// work. An audit entry from WithAudit in
 // ctx is written with it.
 func (s *Store) FinishPurge(ctx context.Context, purgeID int64) (*AccountPurge, error) {
 	err := s.inTx(ctx, func(q *db.Queries) error {
@@ -783,6 +784,10 @@ func (s *Store) FinishPurge(ctx context.Context, purgeID int64) (*AccountPurge, 
 		}
 		// The group's figure drops only at a snapshot.
 		if err := requestUsageRefresh(ctx, q); err != nil {
+			return err
+		}
+		// It can leave a row that several stores held to one of them.
+		if err := queueSplitIfPending(ctx, q); err != nil {
 			return err
 		}
 		if e := auditFrom(ctx); e != nil {

@@ -108,27 +108,28 @@ func (f *holdFixture) held(t *testing.T, id int64) []string {
 	return shas
 }
 
-// TestSearchNoSummaryPlan: with no_summary the plan of SearchMessages
-// computes no snippet (ts_headline), no text_match (the @@ of its query
-// arm) and fetches no sealed_body; without it, it does all three, which is
-// the control that the check sees them. Only the Output lines count: the
-// Filter lines keep their @@. Counter-proofs: drop the no_summary branch
+// TestSearchNoSummaryPlan: with no_summary the plan of SearchMessagesPage
+// computes no text_match (the @@ of its query arm), fetches no sealed_body
+// and, for a hold without a text, no beginning of the body (left); without
+// it, it does all three, which is the control that the check sees them. Only the Output lines count: the
+// Filter lines keep their @@, and the fence around the row names every
+// column of it without reading one. Counter-proofs: drop the no_summary branch
 // of the snippet CASE, the text_match guard, or "AND NOT no_summary" in
-// sealed_body (queries/search.sql, then make generate): each puts
-// ts_headline, @@ or sealed_body back into the true plan's Output.
+// sealed_body (queries/text_search.sql, then make generate): each puts
+// left, @@ or sealed_body back into the true plan's Output.
 func TestSearchNoSummaryPlan(t *testing.T) {
 	f := newHoldFixture(t)
 	conn := connect(t, f.url)
 	query, pattern := "Zahlungsziel", "%Zahlungsziel%"
-	output := func(noSummary bool) string {
+	output := func(noSummary bool, query, pattern *string) string {
 		t.Helper()
-		p := db.SearchMessagesParams{
-			Query: &query, Pattern: &pattern, AttShas: []string{}, NoSummary: noSummary,
+		p := db.SearchMessagesPageParams{
+			Query: query, Pattern: pattern, NoSummary: noSummary, Shas: []string{}, Stores: []int64{}, RowStores: []int64{},
 			Accounts: []int64{f.acc.ID}, EnvelopeAccounts: []int64{}, ScopeAllFolderAccounts: []int64{f.acc.ID},
 			ScopeFolderAccounts: []int64{}, ScopeFolders: []int64{}, RowLimit: 51,
 		}
 		var rec explainer
-		if _, err := db.New(&rec).SearchMessages(f.ctx, p); !errors.Is(err, errRecorded) {
+		if _, err := db.New(&rec).SearchMessagesPage(f.ctx, p); !errors.Is(err, errRecorded) {
 			t.Fatalf("record: %v", err)
 		}
 		rows, err := conn.Query(f.ctx, "EXPLAIN (VERBOSE) "+rec.sql, rec.args...)
@@ -141,35 +142,33 @@ func TestSearchNoSummaryPlan(t *testing.T) {
 		}
 		var out []string
 		for _, l := range lines {
-			if l = strings.TrimSpace(l); strings.HasPrefix(l, "Output:") {
+			if l = strings.TrimSpace(l); strings.HasPrefix(l, "Output:") && !strings.Contains(l, " m.reference_ids") {
 				out = append(out, l)
 			}
 		}
 		return strings.Join(out, "\n")
 	}
-	terms := []string{"ts_headline", "@@", "sealed_body"}
-	with := output(false)
-	for _, term := range terms {
-		if !strings.Contains(with, term) {
-			t.Errorf("without no_summary, the Output lines lack %q:\n%s", term, with)
+	for _, c := range []struct {
+		term           string
+		query, pattern *string
+	}{{"@@", &query, &pattern}, {"sealed_body", &query, &pattern}, {`"left"(`, nil, nil}} {
+		if with := output(false, c.query, c.pattern); !strings.Contains(with, c.term) {
+			t.Errorf("without no_summary, the Output lines lack %q:\n%s", c.term, with)
 		}
-	}
-	without := output(true)
-	for _, term := range terms {
-		if strings.Contains(without, term) {
-			t.Errorf("with no_summary, the Output lines contain %q:\n%s", term, without)
+		if without := output(true, c.query, c.pattern); strings.Contains(without, c.term) {
+			t.Errorf("with no_summary, the Output lines contain %q:\n%s", c.term, without)
 		}
 	}
 }
 
 // TestHoldMatchSendsNoSnippetQueries: hold matching holds the same rows
 // (A by its body, B by its attachment text only) and sends no snippet
-// statement: no AttachmentSnippets and no Headlines. The hook sees the
-// hold's SearchMessages and AttachmentMatches (the control). Regression
+// statement: no TextSnippets, no AttachmentSnippets and no Headlines. The hook sees the
+// hold's TextCandidates and SearchMessagesPage (the control). Regression
 // proof and counter-proof: the base matchHold (s.SearchMessages without
 // noSummary) sends AttachmentSnippets for B, whose text_match is false.
 // The Headlines check is a guard only: this plaintext fixture has no
-// sealed row that could send it. Every SearchMessages the hold sends
+// sealed row that could send it. Every SearchMessagesPage the hold sends
 // carries no_summary = true (its second argument, $2): counter-proofs,
 // drop sf.noSummary = true in matchHold, or NoSummary: f.noSummary in
 // searchParams, and the hold's statements carry false.
@@ -191,12 +190,12 @@ func TestHoldMatchSendsNoSnippetQueries(t *testing.T) {
 
 	var mu sync.Mutex
 	var sent []string
-	var noSummary []any // the no_summary argument of each SearchMessages
+	var noSummary []any // the no_summary argument of each SearchMessagesPage
 	traced, err := store.Open(f.ctx, f.url, store.WithQueryStartArgsHook(func(sql string, args []any) {
 		mu.Lock()
 		defer mu.Unlock()
 		sent = append(sent, sql)
-		if strings.Contains(sql, "-- name: SearchMessages ") && len(args) > 1 {
+		if strings.Contains(sql, "-- name: SearchMessagesPage ") && len(args) > 1 {
 			noSummary = append(noSummary, args[1])
 		}
 	}))
@@ -226,22 +225,22 @@ func TestHoldMatchSendsNoSnippetQueries(t *testing.T) {
 	has := func(name string) bool {
 		return slices.ContainsFunc(sent, func(sql string) bool { return strings.Contains(sql, "-- name: "+name+" ") })
 	}
-	for _, name := range []string{"SearchMessages", "AttachmentMatches"} {
+	for _, name := range []string{"TextCandidates", "SearchMessagesPage"} {
 		if !has(name) {
 			t.Errorf("the hook saw no %s", name)
 		}
 	}
-	for _, name := range []string{"AttachmentSnippets", "Headlines"} {
+	for _, name := range []string{"TextSnippets", "AttachmentSnippets", "Headlines"} {
 		if has(name) {
 			t.Errorf("hold matching sent %s", name)
 		}
 	}
 	if len(noSummary) == 0 {
-		t.Error("the hook saw no SearchMessages arguments")
+		t.Error("the hook saw no SearchMessagesPage arguments")
 	}
 	for i, v := range noSummary {
 		if v != true {
-			t.Errorf("SearchMessages %d: no_summary = %v, want true", i, v)
+			t.Errorf("SearchMessagesPage %d: no_summary = %v, want true", i, v)
 		}
 	}
 }
@@ -252,7 +251,7 @@ func TestHoldMatchSendsNoSnippetQueries(t *testing.T) {
 // those seven; matching again adds nothing. Counter-proofs: in holdPage,
 // take SortAt from r.SentAt (the rows that end pages 1 and 2 have none, so
 // the cursor becomes the zero time after page 1: 2 rows held); in
-// matchHold, end the loop on len(page) <= holdMatchPage (2 rows held).
+// holdPage, report more on len(page) > p.RowLimit (2 rows held).
 func TestHoldMatchPages(t *testing.T) {
 	restore := store.SetHoldMatchPage(2)
 	t.Cleanup(restore)

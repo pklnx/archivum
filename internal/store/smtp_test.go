@@ -389,37 +389,31 @@ func TestSearchEnvelopeRecipients(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Both ways of resolving to: give the same answers.
-	for _, few := range []bool{true, false} {
-		if !few {
-			defer store.SetMaxEnvelopeMatches(0)()
+	for _, c := range []struct {
+		owner int64
+		to    string
+		want  int
+	}{
+		{alice.ID, "hidden-bcc", 1},
+		{alice.ID, "visible", 1},
+		{alice.ID, "nobody", 0},
+		{bob.ID, "visible", 1},
+		// Only the owner of the smtp account sees the BCC recipient.
+		{bob.ID, "hidden-bcc", 0},
+	} {
+		got, err := st.SearchMessages(ctx, store.SearchFilter{Scope: storetest.Viewer(t, st, c.owner), To: c.to, Limit: 50})
+		if err != nil {
+			t.Fatal(err)
 		}
-		for _, c := range []struct {
-			owner int64
-			to    string
-			want  int
-		}{
-			{alice.ID, "hidden-bcc", 1},
-			{alice.ID, "visible", 1},
-			{alice.ID, "nobody", 0},
-			{bob.ID, "visible", 1},
-			// Only the owner of the smtp account sees the BCC recipient.
-			{bob.ID, "hidden-bcc", 0},
-		} {
-			got, err := st.SearchMessages(ctx, store.SearchFilter{Scope: storetest.Viewer(t, st, c.owner), To: c.to, Limit: 50})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got) != c.want {
-				t.Errorf("few=%v owner %d to:%s: %d results, want %d", few, c.owner, c.to, len(got), c.want)
-			}
-			threads, err := st.SearchThreads(ctx, store.SearchFilter{Scope: storetest.Viewer(t, st, c.owner), To: c.to, Limit: 50})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(threads) != c.want {
-				t.Errorf("few=%v owner %d to:%s: %d threads, want %d", few, c.owner, c.to, len(threads), c.want)
-			}
+		if len(got) != c.want {
+			t.Errorf("owner %d to:%s: %d results, want %d", c.owner, c.to, len(got), c.want)
+		}
+		threads, err := st.SearchThreads(ctx, store.SearchFilter{Scope: storetest.Viewer(t, st, c.owner), To: c.to, Limit: 50})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(threads) != c.want {
+			t.Errorf("owner %d to:%s: %d threads, want %d", c.owner, c.to, len(threads), c.want)
 		}
 	}
 }

@@ -147,9 +147,7 @@ func TestContentSearchCost(t *testing.T) {
 	t.Logf("seeded in %v", time.Since(seed).Round(time.Second))
 
 	// Index sizes: the plaintext rows' search vector, its GIN index and the
-	// trigram indexes of the short fields, against the sealed rows' tokens
-	// and their GIN index. The sealed rows have an empty search vector and
-	// no trigram entries, so each index is one form's.
+	// index of the search keys, which holds both forms.
 	var plainCol, sealedCol, tokens float64
 	if err := c.QueryRow(ctx, `SELECT sum(pg_column_size(search)) FILTER (WHERE crypt_version = 0) / 1048576.0,
 		sum(pg_column_size(tokens)) FILTER (WHERE crypt_version > 0) / 1048576.0,
@@ -168,10 +166,7 @@ func TestContentSearchCost(t *testing.T) {
 		return float64(b) / (1 << 20)
 	}
 	t.Logf("search column: plaintext %.0f MB, sealed %.0f MB (%.0f tokens a row)", plainCol, sealedCol, tokens)
-	t.Logf("GIN full text: plaintext %.0f MB; trigram indexes %.0f MB; sealed tokens %.0f MB",
-		idx("messages_search_idx"), idx("messages_subject_trgm_idx", "messages_from_trgm_idx", "messages_rcpt_trgm_idx", "messages_attachment_trgm_idx"),
-		idx("messages_tokens_idx"))
-	t.Logf("attachment texts: plaintext GIN %.1f MB, sealed tokens GIN %.1f MB", idx("attachment_texts_search_idx"), idx("attachment_texts_tokens_idx"))
+	t.Logf("search keys: messages %.0f MB, attachment texts %.1f MB", idx("messages_keys_idx"), idx("attachment_texts_keys_idx"))
 
 	// A page of each search, in each account.
 	common, rare := vocab[3], vocab[5000]

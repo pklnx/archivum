@@ -5037,6 +5037,7 @@ paths:
           description: Full-text query over subject, sender and body.
           schema:
             type: string
+            maxLength: 1000
         - name: account
           in: query
           description: |
@@ -8268,7 +8269,9 @@ components:
           format: date-time
         snippet:
           type: string
-          description: For searches. Matches are marked with U+E000 (start) and U+E001 (end).
+          description: >-
+            For searches. Matches are marked with U+E000 (start) and U+E001 (end). If the snippets of a page take
+            longer than about 10 seconds, the remaining rows show the start of the text instead, without marks.
         hasAttachment:
           type: boolean
         thread:

@@ -245,6 +245,13 @@ func applyMigrations(ctx context.Context, st *store.Store, cfg *config.Config, r
 		return err
 	}
 	ensureAuditPartitions(ctx, st)
+	space, err := st.SearchMigrationSpace(ctx)
+	if err != nil {
+		return err
+	}
+	if space > 0 {
+		report(fmt.Sprintf("This migration needs about %d GB of free disk space on the database server.", (space+1<<30-1)>>30))
+	}
 	applied, err := st.Migrate(ctx)
 	if err != nil {
 		return migrationError(ctx, st, err)

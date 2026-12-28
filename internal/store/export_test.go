@@ -40,14 +40,6 @@ func (s *Store) BeginForTest(ctx context.Context) (pgx.Tx, error) {
 	return s.pool.Begin(ctx)
 }
 
-// SetMaxEnvelopeMatches changes how many envelope matches a to: filter
-// takes as a list, until the returned function restores it.
-func SetMaxEnvelopeMatches(n int) (restore func()) {
-	old := maxEnvelopeMatches
-	maxEnvelopeMatches = n
-	return func() { maxEnvelopeMatches = old }
-}
-
 // SetHoldMatchPage changes how many search results hold matching stores
 // at a time, until the returned function restores it.
 func SetHoldMatchPage(n int) (restore func()) {
@@ -233,14 +225,6 @@ func ScopeFolderParams(sc Scope) (allFolderAccounts, folderAccounts, folders []i
 // ShareView is shareView: what an owner sees of another user's read.
 var ShareView = shareView
 
-// SetMaxAttachmentMatches changes how many attachment matches a query
-// takes as a list, until the returned function restores it.
-func SetMaxAttachmentMatches(n int) (restore func()) {
-	old := maxAttachmentMatches
-	maxAttachmentMatches = n
-	return func() { maxAttachmentMatches = old }
-}
-
 // AttachmentSnippetsOf runs the attachment snippet step of a listing for
 // rows with the given hashes, as if they had matched by an attachment
 // only, with the scope's accounts.
@@ -250,14 +234,39 @@ func (s *Store) AttachmentSnippetsOf(ctx context.Context, sc Scope, query string
 		rows[i].SHA256 = sha
 	}
 	all, folderAccounts, folders := sc.folderParams()
-	p := db.SearchMessagesParams{
+	ap, err := s.addressParams(sc)
+	if err != nil {
+		return nil, err
+	}
+	p := db.SearchMessagesPageParams{
 		Query: &query, Accounts: sc.ids(), ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders,
+		ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
 	}
 	if err := s.searchTokens(ctx, &p, SearchFilter{Query: query}); err != nil {
 		return nil, err
 	}
-	sealed := newSealedSnippets(&query)
-	if err := s.attachmentSnippets(ctx, p, shas, rows, sealed); err != nil {
+	var preview string
+	var found []db.AttachmentSnippetsRow
+	err = s.snapshot(ctx, func(q *db.Queries) error {
+		stores, err := q.SearchStores(ctx, db.SearchStoresParams{Accounts: []int64{}, RowAccounts: p.Accounts})
+		if err != nil {
+			return err
+		}
+		text, err := (&textSearcher{q: q, p: p}).searchText(ctx)
+		if err != nil {
+			return err
+		}
+		if preview, err = previewQuery(text.Simple, text.German, text.English); err != nil {
+			return err
+		}
+		found, err = attachmentSnippets(ctx, q, p, preview, stores.RowStores, shas)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	sealed := newSealedSnippets(&preview)
+	if err := s.matchedAttachments(found, rows, sealed); err != nil {
 		return nil, err
 	}
 	return rows, sealed.apply(ctx, s, rows)
@@ -316,7 +325,7 @@ func TokenQueryForTest(configs []string, hold bool) (string, error) {
 		return "true", nil
 	}
 	var b strings.Builder
-	n.render(&b, func(l string) string { return strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(l) })
+	n.render(&b, func(l string) string { return l })
 	return b.String(), nil
 }
 
@@ -408,54 +417,22 @@ func (s *Store) GrantEventForTest(ctx context.Context, grantID, ownerID, groupID
 	})
 }
 
-// SetMaxAddressMatches changes how many messages AddressMatches may find
-// for a search of a scope of only address accounts to be narrowed to
-// them (#128), until the returned function restores it.
+// SetMaxAddressMatches changes how many messages the reader may open in
+// accounts read in part for a search to go through these messages, until the
+// returned function restores it.
 func SetMaxAddressMatches(n int) (restore func()) {
 	old := maxAddressMatches
 	maxAddressMatches = n
 	return func() { maxAddressMatches = old }
 }
 
-// SetAddressPathHook makes every search of a scope with address accounts
-// report whether it was narrowed to AddressMatches (#128), until the
-// returned function removes the hook.
+// SetAddressPathHook makes every search of a scope with accounts read in part
+// report whether it was narrowed to the messages the reader may open, until
+// the returned function removes the hook.
 func SetAddressPathHook(hook func(narrowed bool)) (restore func()) {
 	old := addressPathHook
 	addressPathHook = hook
 	return func() { addressPathHook = old }
-}
-
-// AttachmentQueriesForTest runs AttachmentMatches and AttachmentSnippets
-// for sc with the plaintext query arms only (no tokens): the hashes the
-// first finds, and those of the second among shas (#128,
-// TestAddressAttachmentQueries).
-func (s *Store) AttachmentQueriesForTest(ctx context.Context, sc Scope, query string, shas []string) (matches, snippets []string, err error) {
-	all, folderAccounts, folders := sc.folderParams()
-	ap, err := s.addressParams(sc)
-	if err != nil {
-		return nil, nil, err
-	}
-	matches, err = s.q.AttachmentMatches(ctx, db.AttachmentMatchesParams{
-		Query: query, Accounts: sc.ids(), RowLimit: 1000,
-		ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: sc.after, ScopeBefore: sc.before,
-		ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	rows, err := s.q.AttachmentSnippets(ctx, db.AttachmentSnippetsParams{
-		Query: query, Shas: shas, Accounts: sc.ids(),
-		ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: sc.after, ScopeBefore: sc.before,
-		ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, r := range rows {
-		snippets = append(snippets, strings.TrimRight(r.Sha256, " "))
-	}
-	return matches, snippets, nil
 }
 
 // AuditSubjectsForTest runs auditSubjects for the viewer's current scope
@@ -583,6 +560,74 @@ func SetAnnotationPages(rows, bytes int64) (restore func()) {
 	return func() { annotationLimits = old }
 }
 
+// PlainTextSearch is SearchMessages, or with threads SearchThreads, without what textPage uses to read less: every
+// row of the archive is a candidate, and every store one of the reader's.
+func (s *Store) PlainTextSearch(ctx context.Context, f SearchFilter, threads bool) ([]MessageSummary, error) {
+	p, err := s.searchParams(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	var page textRows
+	if err := s.snapshot(ctx, func(q *db.Queries) error {
+		t := &textSearcher{q: q, p: p, sc: f.Scope, threads: threads}
+		var shas []string
+		var stores []int64
+		if err := s.pool.QueryRow(ctx, `SELECT array_agg(sha256::text), array_agg(store_id) FROM messages`).Scan(&shas, &stores); err != nil {
+			return err
+		}
+		if err := s.pool.QueryRow(ctx, `SELECT array_agg(id) FROM message_stores`).Scan(&t.rowStores); err != nil {
+			return err
+		}
+		t.prefixes = t.rowStores
+		if page.rows, err = t.page(ctx, shas, stores, int(p.RowLimit)); err != nil {
+			return err
+		}
+		return t.finish(ctx, &page)
+	}); err != nil {
+		return nil, err
+	}
+	return s.summaries(ctx, p, page)
+}
+
+// SetSearchSnapshotHook calls hook between the statements of each search
+// with a text, after the candidates, until the returned function restores
+// it.
+func SetSearchSnapshotHook(hook func()) (restore func()) {
+	old := searchSnapshotHook
+	searchSnapshotHook = hook
+	return func() { searchSnapshotHook = old }
+}
+
+// MaxQueryKeys is maxQueryKeys.
+const MaxQueryKeys = maxQueryKeys
+
+// SearchKeyQueries returns the queries over the search keys that a search
+// with f sends.
+func (s *Store) SearchKeyQueries(ctx context.Context, f SearchFilter) ([]string, error) {
+	p, err := s.searchParams(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	t := &textSearcher{p: p, sc: f.Scope}
+	err = s.snapshot(ctx, func(q *db.Queries) error {
+		t.q = q
+		return t.prepare(ctx)
+	})
+	return append(append(t.keys.messages, t.keys.attachments...), t.keys.envelopes...), err
+}
+
+// KeyRunsForTest is keyRuns: the query over the search keys for the rows
+// of prefix whose field contains a value, already in lower case.
+var KeyRunsForTest = keyRuns
+
+// SetSealedHoldLookup turns the lookup of the sealed pass on or off until
+// the returned function restores it.
+func SetSealedHoldLookup(on bool) (restore func()) {
+	old := sealedHoldLookup
+	sealedHoldLookup = on
+	return func() { sealedHoldLookup = old }
+}
+
 // SetAnnotationFormRows changes how many entries a change of form and
 // verify read at a time, until the returned function restores it.
 func SetAnnotationFormRows(rows int32) (restore func()) {
@@ -609,4 +654,20 @@ func TokensForTest(x *contentcrypt.Indexer, lexemes []string, subject string) []
 	t.lexemes(lexemes)
 	t.words(fieldSubject, subject)
 	return t.list()
+}
+
+// PreviewQueryForTest is previewQuery.
+var PreviewQueryForTest = previewQuery
+
+// SetPreviewBudget changes how long a statement makes previews until the
+// returned function restores it.
+func SetPreviewBudget(d time.Duration) (restore func()) {
+	old := previewBudget
+	previewBudget = d
+	return func() { previewBudget = old }
+}
+
+// HeadlinesForTest is headlines: the snippets of opened sealed texts.
+func (s *Store) HeadlinesForTest(ctx context.Context, preview string, texts []string) ([]string, error) {
+	return s.headlines(ctx, preview, texts)
 }

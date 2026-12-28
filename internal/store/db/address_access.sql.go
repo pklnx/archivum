@@ -142,60 +142,6 @@ func (q *Queries) AddressIsReceiving(ctx context.Context, address string) (bool,
 	return column_1, err
 }
 
-const addressMatches = `-- name: AddressMatches :many
-SELECT DISTINCT l.message_sha256::text AS sha256
-FROM envelopes e
-JOIN message_locations l ON l.id = e.location_id
-JOIN folders f ON f.id = l.folder_id
-WHERE e.addr_keys && $1::text[]
-  AND f.account_id = ANY ($2::bigint[])
-  AND scope_address_granted(l.id, f.account_id, $2::bigint[],
-                            $3::text[], $4::timestamptz[],
-                            $5::timestamptz[])
-LIMIT $6
-`
-
-type AddressMatchesParams struct {
-	AllKeys              []string
-	ScopeAddressAccounts []int64
-	ScopeAddressKeys     []string
-	ScopeAddressFrom     []time.Time
-	ScopeAddressUntil    []time.Time
-	RowLimit             int32
-}
-
-// Access by address: up to row_limit hashes the scope's address entries
-// open, found through envelopes_addr_keys_idx and checked by the address
-// arm of the location predicate. SearchMessages and the thread queries
-// narrow a scope of only address accounts to them (address_narrow); with
-// more, they walk as for every other scope.
-func (q *Queries) AddressMatches(ctx context.Context, arg AddressMatchesParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, addressMatches,
-		arg.AllKeys,
-		arg.ScopeAddressAccounts,
-		arg.ScopeAddressKeys,
-		arg.ScopeAddressFrom,
-		arg.ScopeAddressUntil,
-		arg.RowLimit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []string
-	for rows.Next() {
-		var sha256 string
-		if err := rows.Scan(&sha256); err != nil {
-			return nil, err
-		}
-		items = append(items, sha256)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const countAddressAccess = `-- name: CountAddressAccess :one
 SELECT count(*)::bigint AS account_entries,
        count(*) FILTER (WHERE user_id = $1::bigint)::bigint AS user_entries

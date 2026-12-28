@@ -75,9 +75,9 @@ func (w *hashWorld) talk() {
 	rows[len(rows)-1] += ` FROM generate_series(1, 3) j`
 	w.mail(strings.Join(rows, " UNION ALL "))
 	w.exec(`SET session_replication_role = replica`)
-	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys)
-		SELECT id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-01', '{b@example.com}'
-		FROM message_locations WHERE message_sha256 = $1`, namedHash("talk-shared"))
+	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys, account_id)
+		SELECT l.id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-01', '{b@example.com}', f.account_id
+		FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE message_sha256 = $1`, namedHash("talk-shared"))
 	w.exec(`RESET session_replication_role`)
 }
 
@@ -423,12 +423,12 @@ func newLinkArchive(w *offlineWorld, seed uint64) *linkArchive {
 			location++
 			add(`INSERT INTO message_locations (id, message_sha256, store_id, folder_id, uidvalidity, uid) VALUES (%d, '%s', %d, %d, 1, %[1]d)`, location, m.sha, s, account*10+1+a.r.IntN(3))
 			if a.r.IntN(5) < 3 {
-				add(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys) VALUES (%d, 'a', '{b}', 'b', %s, '{%s}')`, location, week(), []string{"k", "j"}[a.r.IntN(2)])
+				add(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys, account_id) VALUES (%d, 'a', '{b}', 'b', %s, '{%s}', %d)`, location, week(), []string{"k", "j"}[a.r.IntN(2)], account)
 			}
 		}
 	}
-	add(`INSERT INTO store_holdings (store_id, sha256, row_store_id, locations)
-		SELECT a.store_id, l.message_sha256, l.store_id, count(*) FROM message_locations l JOIN folders f ON f.id = l.folder_id JOIN accounts a ON a.id = f.account_id
+	add(`INSERT INTO store_holdings (store_id, sha256, row_store_id, search_store, locations)
+		SELECT a.store_id, l.message_sha256, l.store_id, l.store_id, count(*) FROM message_locations l JOIN folders f ON f.id = l.folder_id JOIN accounts a ON a.id = f.account_id
 		WHERE l.store_id <> a.store_id GROUP BY 1, 2, 3 ON CONFLICT DO NOTHING`)
 	add(`RESET session_replication_role`)
 	w.exec(strings.Join(sql, ";\n"))
@@ -654,7 +654,7 @@ func TestThreadHashKey(t *testing.T) {
 						stmts = sent()
 						for _, s := range stmts {
 							out = append(out, strings.ReplaceAll(fmt.Sprintf("%s %v", s.sql, s.args), namedHash(key), "HASH"))
-							if n := s.queryName(); n == "SearchMessages" || n == "SearchThreads" || n == "CountThreadMatches" {
+							if n := s.queryName(); n == "SearchMessagesPage" || n == "ScopeNewest" || n == "SearchThreadsPage" || n == "CountThreadPageMatches" {
 								t.Errorf("%s: sent %s", key, n)
 							}
 						}
@@ -686,19 +686,14 @@ func TestThreadHashKey(t *testing.T) {
 					}
 					for what, f := range filters {
 						f.Scope, f.Limit = w.scopes[scope], 50
-						// The unchanged list: what the query lists for a key
-						// that is not checked, sent for the key instead.
+						// Another key is not checked.
 						f.Thread = "not a hash"
 						sent()
 						_, err := list(f)
 						w.must(err)
-						var unchanged sentStatement
 						for _, s := range sent() {
-							switch s.queryName() {
-							case name:
-								unchanged = s
-							case "GetMessageSummary", "HashIsThreadID":
-								t.Errorf("%s: sent %s for a key that is no hash", what, s.queryName())
+							if n := s.queryName(); n == "GetMessageSummary" || n == "HashIsThreadID" {
+								t.Errorf("%s: sent %s for a key that is no hash", what, n)
 							}
 						}
 						for _, key := range []string{keyOwn, keyOwnID, keyReply, keyRef} {
@@ -709,13 +704,14 @@ func TestThreadHashKey(t *testing.T) {
 							for i, r := range rows {
 								got[i] = r.SHA256
 							}
-							args := slices.Clone(unchanged.args)
-							for i, a := range args {
-								if p, ok := a.(*string); ok && p != nil && *p == "not a hash" {
-									args[i] = &f.Thread
-								}
+							// The list without what reads less and without the
+							// check.
+							plain, err := st.PlainTextSearch(w.ctx, f, name == "SearchThreads")
+							w.must(err)
+							var want []string
+							for _, r := range plain {
+								want = append(want, r.SHA256)
 							}
-							want := w.hashes(unchanged.sql, args)
 							if !slices.Equal(got, want) {
 								t.Errorf("%s, %s: listed %q, the unchanged list %q", what, key, got, want)
 							}
@@ -728,20 +724,6 @@ func TestThreadHashKey(t *testing.T) {
 			}
 		}
 	})
-}
-
-// hashes are the sha256 column of a query's rows.
-func (w *hashWorld) hashes(sql string, args []any) []string {
-	w.t.Helper()
-	rows, err := w.c.Query(w.ctx, sql, args...)
-	w.must(err)
-	maps, err := pgx.CollectRows(rows, pgx.RowToMap)
-	w.must(err)
-	out := make([]string, len(maps))
-	for i, m := range maps {
-		out[i] = m["sha256"].(string)
-	}
-	return out
 }
 
 // TestLowestStoreShown: of a message in two stores of the scope the view

@@ -45,13 +45,13 @@ func SplitToStore(t testing.TB, dbURL string, accountID int64, shas ...string) i
 		{"messages", "sha256"}, {"attachment_index_state", "message_sha256"}, {"attachment_texts", "message_sha256"},
 	} {
 		var cols string
-		// Every column the table stores but the store and the seq,
+		// Every column the table stores but the stores and the seq,
 		// which the copy gets anew (a new leaf of the attestation chain).
 		if err := tx.QueryRow(ctx, `
 			SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
 			FROM information_schema.columns
 			WHERE table_schema = current_schema() AND table_name = $1
-			  AND column_name NOT IN ('store_id', 'seq') AND is_generated = 'NEVER'`, table.name).Scan(&cols); err != nil {
+			  AND column_name NOT IN ('store_id', 'seq', 'search_store') AND is_generated = 'NEVER'`, table.name).Scan(&cols); err != nil {
 			t.Fatal(err)
 		}
 		q := `INSERT INTO ` + table.name + ` (store_id, ` + cols + `) SELECT $1, ` + cols +

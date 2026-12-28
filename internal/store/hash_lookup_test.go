@@ -81,9 +81,9 @@ func newHashWorld(t *testing.T, dedup, analyzed bool) *hashWorld {
 		UNION ALL SELECT 'shared', 'shared', 'f1' UNION ALL SELECT 'ungranted', 'shared', 'f2'
 		UNION ALL SELECT h, 'other' || i, 'f1' FROM unnest(ARRAY['popular', 'foreign']) h, generate_series(1, 40) i`)
 	w.exec(`SET session_replication_role = replica`)
-	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys)
-		SELECT id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-01', '{b@example.com}'
-		FROM message_locations WHERE message_sha256 = $1`, namedHash(hashShared))
+	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys, account_id)
+		SELECT l.id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-01', '{b@example.com}', f.account_id
+		FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE message_sha256 = $1`, namedHash(hashShared))
 	w.exec(`RESET session_replication_role`)
 	w.deepenFolderIndex()
 	if analyzed {
@@ -634,7 +634,8 @@ func TestHashLookupSamePath(t *testing.T) {
 // Counter-proofs: use s.q in GetMessageDetail's function for hashLookup:
 // fails (also TestNoPoolInTransactions); set the settings for the session
 // and commit in hashLookup: fails; use s.q for ListConversation in
-// GetConversation, or for HashIsThreadID in threadEmpty: fails for each.
+// GetConversation, or for HashIsThreadID in threadEmpty: fails for each; set
+// LocalList for the session and commit in snapshot: fails.
 func TestHashLookupOneConnection(t *testing.T) {
 	w := newOfflineWorld(t)
 	alice := w.user("alice")
@@ -645,7 +646,8 @@ func TestHashLookupOneConnection(t *testing.T) {
 	st, err := store.Open(w.ctx, storetest.WithMaxConns(t, w.url, 1))
 	w.must(err)
 	defer st.Close()
-	const settings = `SELECT concat_ws(' ', current_setting('jit'), current_setting('enable_seqscan'), current_setting('enable_sort'), current_setting('enable_incremental_sort'))`
+	const settings = `SELECT concat_ws(' ', current_setting('jit'), current_setting('enable_seqscan'), current_setting('enable_sort'), current_setting('enable_incremental_sort'),
+		current_setting('enable_bitmapscan'))`
 	setting := func() (s string) {
 		t.Helper()
 		w.must(st.QueryRowForTest(w.ctx, settings).Scan(&s))
@@ -749,15 +751,15 @@ func TestHashQueriesListed(t *testing.T) {
 	const (
 		byFolder = "looks the hash up in the folders of the scope"
 		shown    = "takes the hashes of rows a query for the scope or the viewer returned before"
-		thread   = "takes a thread key, which can be a hash: the list runs for it only if threadEmpty finds a message with this hash in the scope or a message with this text as its thread ID"
-		counts   = "takes the thread keys of rows SearchThreads returned before"
+		counts   = "takes the thread keys of rows SearchThreadsPage returned before"
+		page     = "takes hashes the search found in the stores of the scope (text_search.sql), and a thread key, which can be a hash: the list runs for it only if threadEmpty finds a message with this hash in the scope or a message with this text as its thread ID"
 		links    = "takes the keys of a message the scope sees: finds the linked messages through indexes over the whole archive and drops those outside the scope (docs/development/architecture.md, Conversations)"
 		marks    = "takes the hashes of messages just shown and reads all their copies: starting from the reader's folders costs many times more (docs/development/architecture.md, Lookups by message hash)"
 	)
 	listed := map[string]string{
 		"GetMessageSummary": byFolder, "ListLocations": byFolder, "OfflineFiles": byFolder, "VisibleHashes": byFolder, "OfflineHashLocations": byFolder,
 		"AttachmentSnippets": shown, "AuditSubjects": shown, "GoBDSelectedAmong": shown,
-		"SearchMessages": thread, "SearchThreads": thread, "CountThreadMatches": counts,
+		"SearchMessagesPage": page, "SearchThreadsPage": page, "CountThreadPageMatches": counts,
 		"ListConversation": links, "ListShareOnlyLocations": marks,
 	}
 	scope := regexp.MustCompile(`(?:@|arg\()(?:offline_|shared_|own_)?accounts\b`)

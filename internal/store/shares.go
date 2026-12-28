@@ -377,10 +377,19 @@ func (s *Store) ListShareOnlyLocations(ctx context.Context, sc, full Scope, shas
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.q.ListShareOnlyLocations(ctx, db.ListShareOnlyLocationsParams{
-		Shas: shas, SharedAccounts: shared.ids(), OwnAccounts: full.Own().ids(),
-		ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: shared.after, ScopeBefore: shared.before,
-		ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
+	own := full.Own().ids()
+	var rows []db.ListShareOnlyLocationsRow
+	err = s.snapshot(ctx, func(q *db.Queries) error {
+		stores, err := q.SearchStores(ctx, db.SearchStoresParams{Accounts: []int64{}, RowAccounts: append(shared.ids(), own...)})
+		if err != nil {
+			return err
+		}
+		rows, err = q.ListShareOnlyLocations(ctx, db.ListShareOnlyLocationsParams{
+			Shas: shas, SharedAccounts: shared.ids(), OwnAccounts: own, RowStores: stores.RowStores,
+			ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: shared.after, ScopeBefore: shared.before,
+			ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err

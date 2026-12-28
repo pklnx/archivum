@@ -31,11 +31,11 @@ var offlineColumns = map[string]map[string]string{
 		"sha256": "written once", "size": "written once", "message_id": "written once", "subject": "written once",
 		"from_addr": "written once", "sent_at": "written once", "sort_at": "written once",
 		"created_at": "written once; in the tag of a message without a date",
-		"store_id":   "reaches the locations by ON UPDATE CASCADE",
+		"store_id":   "reaches the locations by ON UPDATE CASCADE", "search_store": "for the search only",
 	},
 	"attachment_texts": {
 		"status": inTrigger, "ocr_version": inTrigger, "part_index": inTrigger,
-		"message_sha256": "the key", "store_id": "reaches the locations by ON UPDATE CASCADE",
+		"message_sha256": "the key", "store_id": "reaches the locations by ON UPDATE CASCADE", "search_store": "for the search only",
 		"filename": "changes with the row only", "body_text": "changes with the row, the status or the storage form",
 	},
 	"attachment_index_state": {
@@ -46,8 +46,8 @@ var offlineColumns = map[string]map[string]string{
 		"revision":  inTrigger,
 		"mail_from": "with revision", "rcpt_to": "with revision", "received_at": "with revision", "client_ip": "with revision",
 		"helo": "with revision", "crypt_version": "with revision", "crypt_key_id": "with revision", "sealed": "with revision",
-		"location_id": "the key",
-		"rcpt_text":   "derived, not delivered", "rcpt_tokens": "derived, not delivered", "addr_keys": "derived, not delivered",
+		"location_id": "the key", "account_id": "the account of the location's folder",
+		"rcpt_text": "derived, not delivered", "rcpt_tokens": "derived, not delivered", "addr_keys": "derived, not delivered",
 	},
 }
 

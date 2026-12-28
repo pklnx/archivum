@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/pklnx/archivum/internal/store"
-	"github.com/pklnx/archivum/internal/store/db"
 	"github.com/pklnx/archivum/internal/store/storetest"
 	"github.com/pklnx/archivum/internal/testwait"
 )
@@ -455,11 +454,10 @@ func attachmentScope(t *testing.T, st *store.Store, user int64) store.Scope {
 
 // TestAttachmentTextGate: every search entry point finds a message by its
 // attachment text only through a location of the scope that shows it:
-// SearchMessages with att_shas and with the walk, SearchThreads (both
+// SearchMessagesPage, SearchThreadsPage (both
 // arms: the thread of X, whose body has a word that M, newer in the same
-// thread, has only in its PDF, keeps X as its row) and CountThreadMatches
-// (that thread counts 1), each in both modes, AttachmentMatches, AttachmentSnippets and a
-// filter hold. alice's location shows M's PDF text, bob's (another group)
+// thread, has only in its PDF, keeps X as its row) and CountThreadPageMatches
+// (that thread counts 1), AttachmentSnippets and a filter hold. alice's location shows M's PDF text, bob's (another group)
 // does not until his extraction; a user moved into bob's group keeps
 // hers. Each account here has a store of its own (#35), so a save of
 // another user of that group gets a copy without the text. Both
@@ -479,9 +477,7 @@ func TestAttachmentTextGate(t *testing.T) {
 	f.extracted(m.SHA256, pdfText(1, "Zahlungserinnerung Kundennummer"))
 	f.extracted(x.SHA256)
 	f.save(fb, known(m), known(x))
-	// Y, which both can search for both words, so that the walk runs for
-	// both: it starts only when AttachmentMatches finds more than its
-	// limit.
+	// Y, which both can search for both words.
 	y := attMsg(3, "Hallo", "t2")
 	f.save(fa, y)
 	f.extracted(y.SHA256, pdfText(1, "Kundennummer Zahlungserinnerung Lieferschein"))
@@ -491,13 +487,13 @@ func TestAttachmentTextGate(t *testing.T) {
 	const word = "Kundennummer"
 
 	type view struct {
-		messages, walk, threads, threadsWalk []string
-		// counts and countsWalk are the threads found by the word that X
+		messages, threads []string
+		// counts are the threads found by the word that X
 		// has in its body and M only in its PDF, as "representative/count":
-		// the newer-match arm of SearchThreads and CountThreadMatches.
-		counts, countsWalk []string
-		matches, snippets  int
-		hold               int64
+		// the newer-match arm of SearchThreadsPage and CountThreadPageMatches.
+		counts   []string
+		snippets int
+		hold     int64
 	}
 	look := func(user int64) view {
 		t.Helper()
@@ -538,28 +534,13 @@ func TestAttachmentTextGate(t *testing.T) {
 		v.messages = search()
 		v.threads, _ = threads(word)
 		_, v.counts = threads("Zahlungserinnerung")
-		restore := store.SetMaxAttachmentMatches(0)
-		v.walk = search()
-		v.threadsWalk, _ = threads(word)
-		_, v.countsWalk = threads("Zahlungserinnerung")
-		restore()
-		var accounts []int64
-		for _, a := range sc.Accounts {
-			accounts = append(accounts, a.ID)
-		}
-		q := db.New(f.conn)
-		shas, err := q.AttachmentMatches(f.ctx, db.AttachmentMatchesParams{Query: word, Accounts: accounts, RowLimit: 10,
-			ScopeAllFolderAccounts: accounts, ScopeFolderAccounts: []int64{}, ScopeFolders: []int64{}})
+		found, err := f.st.AttachmentSnippetsOf(f.ctx, sc, word, []string{m.SHA256})
 		if err != nil {
 			t.Fatal(err)
 		}
-		v.matches = len(shas)
-		snips, err := q.AttachmentSnippets(f.ctx, db.AttachmentSnippetsParams{Query: word, Shas: []string{m.SHA256}, Accounts: accounts,
-			ScopeAllFolderAccounts: accounts, ScopeFolderAccounts: []int64{}, ScopeFolders: []int64{}})
-		if err != nil {
-			t.Fatal(err)
+		if found[0].MatchedAttachment != nil {
+			v.snippets++
 		}
-		v.snippets = len(snips)
 		id, err := f.st.AddLegalHold(f.ctx, store.NewLegalHold{Name: fmt.Sprintf("h%d-%d", user, time.Now().UnixNano()), Reason: "r", OwnerID: &user,
 			Filter: &store.HoldFilter{Query: word}})
 		if err != nil {
@@ -577,17 +558,14 @@ func TestAttachmentTextGate(t *testing.T) {
 		t.Helper()
 		// Without M's text: thread t1 through X, count 1.
 		counts := []string{x.SHA256[60:] + "/1", y.SHA256[60:] + "/1"}
-		want := view{messages: []string{y.SHA256}, walk: []string{y.SHA256}, threads: []string{y.SHA256}, threadsWalk: []string{y.SHA256},
-			counts: counts, countsWalk: counts, matches: 1, hold: 1}
+		want := view{messages: []string{y.SHA256}, threads: []string{y.SHA256},
+			counts: counts, hold: 1}
 		if yes {
 			both := []string{m.SHA256, y.SHA256}
 			counts := []string{m.SHA256[60:] + "/2", y.SHA256[60:] + "/1"}
-			want = view{messages: both, walk: both, threads: both, threadsWalk: both, counts: counts, countsWalk: counts,
-				matches: 2, snippets: 1, hold: 2}
+			want = view{messages: both, threads: both, counts: counts, snippets: 1, hold: 2}
 		}
-		if !slices.Equal(v.messages, want.messages) || !slices.Equal(v.walk, want.walk) || !slices.Equal(v.threads, want.threads) ||
-			!slices.Equal(v.threadsWalk, want.threadsWalk) || !slices.Equal(v.counts, want.counts) ||
-			!slices.Equal(v.countsWalk, want.countsWalk) || v.matches != want.matches ||
+		if !slices.Equal(v.messages, want.messages) || !slices.Equal(v.threads, want.threads) || !slices.Equal(v.counts, want.counts) ||
 			v.snippets != want.snippets || v.hold != want.hold {
 			t.Errorf("%s:\n got  %+v\n want %+v", name, v, want)
 		}

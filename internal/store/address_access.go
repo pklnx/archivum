@@ -182,12 +182,6 @@ func addressAccounts(ctx context.Context, q *db.Queries, sc *Scope, byAddress ma
 // address.
 func (a ScopeAccount) ByAddress() bool { return a.Addresses != nil }
 
-// onlyAddress reports whether the scope holds accounts and all of them
-// are address accounts.
-func (sc Scope) onlyAddress() bool {
-	return len(sc.Accounts) > 0 && !slices.ContainsFunc(sc.Accounts, func(a ScopeAccount) bool { return !a.ByAddress() })
-}
-
 // hasAddress reports whether the scope holds an address account.
 func (sc Scope) hasAddress() bool {
 	return slices.ContainsFunc(sc.Accounts, ScopeAccount.ByAddress)
@@ -253,46 +247,16 @@ func addressParamsWith(sc Scope, open func() *contentcrypt.Keys) (addrParams, er
 	return p, nil
 }
 
-// maxAddressMatches is how many messages AddressMatches may find for a
-// search of a scope of only address accounts to take them as a list; with
-// more, it walks as for every other scope. A variable for tests.
+// maxAddressMatches is how many messages the reader may open in the
+// accounts they read only in part for a search to go through these
+// messages; with more, it uses the indexes as for every other account
+// (textSearcher.readInPart). A variable for tests.
 var maxAddressMatches = 20000
 
 // addressPathHook, when set by a test, learns which path a search of a
-// scope with address accounts took: narrowed to AddressMatches or not.
+// scope with accounts read in part took: narrowed to the messages the
+// reader may open, or not.
 var addressPathHook func(narrowed bool)
-
-// addressNarrow fills the address parameters of a search and, for a scope
-// of only address accounts, the visible hashes AddressMatches finds
-// (address_narrow), unless there are more than maxAddressMatches.
-func (s *Store) addressNarrow(ctx context.Context, sc Scope, p *db.SearchMessagesParams) error {
-	ap, err := s.addressParams(sc)
-	if err != nil {
-		return err
-	}
-	p.ScopeAddressAccounts, p.ScopeAddressKeys, p.ScopeAddressFrom, p.ScopeAddressUntil = ap.accounts, ap.keys, ap.from, ap.until
-	if !sc.hasAddress() {
-		return nil
-	}
-	narrowed := false
-	if sc.onlyAddress() {
-		shas, err := s.q.AddressMatches(ctx, db.AddressMatchesParams{
-			AllKeys: ap.all, ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys,
-			ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until, RowLimit: int32(maxAddressMatches) + 1, //nolint:gosec // small
-		})
-		if err != nil {
-			return err
-		}
-		if len(shas) <= maxAddressMatches {
-			narrowed = true
-			p.AddressNarrow, p.AddressShas = true, append([]string{}, shas...)
-		}
-	}
-	if addressPathHook != nil {
-		addressPathHook(narrowed)
-	}
-	return nil
-}
 
 // addressFolderCounts sets the journal folder of each address account of
 // the scope, with the number of messages its entries open.

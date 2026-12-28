@@ -230,35 +230,39 @@ func TestSearchThreadsPaging(t *testing.T) {
 }
 
 // sqlc has no fragments, so the filter predicate of the listings exists
-// once per query and alias. The copies must stay equal.
+// once per query and alias. The copies must stay equal, word for word.
+// Counter-proof: change any line of one copy.
 func TestSearchFilterCopies(t *testing.T) {
-	src, err := os.ReadFile("queries/search.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
 	alias := regexp.MustCompile(`\b[mnt]\.`)
-	var copies []string
-	for _, part := range strings.Split(string(src), "-- filters:begin")[1:] {
-		body, _, ok := strings.Cut(part, "-- filters:end")
-		if !ok {
-			t.Fatal("filters:begin without filters:end")
+	read := func(file string, n int) (src string, copies []string) {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
 		}
-		var lines []string
-		for _, l := range strings.Split(body, "\n") {
-			lines = append(lines, strings.TrimSpace(l))
+		for _, part := range strings.Split(string(b), "-- filters:begin")[1:] {
+			body, _, ok := strings.Cut(part, "-- filters:end")
+			if !ok {
+				t.Fatal("filters:begin without filters:end")
+			}
+			var lines []string
+			for _, l := range strings.Split(body, "\n") {
+				lines = append(lines, strings.TrimSpace(l))
+			}
+			copies = append(copies, alias.ReplaceAllString(strings.Join(lines, "\n"), "x."))
 		}
-		copies = append(copies, alias.ReplaceAllString(strings.Join(lines, "\n"), "x."))
-	}
-	if len(copies) != 4 {
-		t.Fatalf("found %d copies, want 4 (SearchMessages, SearchThreads twice, CountThreadMatches)", len(copies))
-	}
-	for i, c := range copies[1:] {
-		if c != copies[0] {
-			t.Errorf("copy %d differs from the first:\n%s\n---\n%s", i+2, c, copies[0])
+		if len(copies) != n {
+			t.Fatalf("%s: found %d copies, want %d", file, len(copies), n)
 		}
+		for i, c := range copies[1:] {
+			if c != copies[0] {
+				t.Errorf("%s: copy %d differs from the first:\n%s\n---\n%s", file, i+2, c, copies[0])
+			}
+		}
+		return string(b), copies
 	}
+	src, copies := read("queries/text_search.sql", 4) // messages, threads twice, counts
 
-	// The gone flag of each row (SearchMessages, SearchThreads) has the
+	// The gone flag of each row (of both pages) has the
 	// gone filter's account scope: the same predicates on the gone (g) and
 	// present (p) locations, so a row is flagged exactly when the filter
 	// would list it (#389).
@@ -280,7 +284,7 @@ func TestSearchFilterCopies(t *testing.T) {
 		t.Fatalf("gone filter scope %q, want four predicates", want)
 	}
 	flags := 0
-	for _, part := range strings.Split(string(src), "(EXISTS (\n")[1:] {
+	for _, part := range strings.Split(src, "(EXISTS (\n")[1:] {
 		flag, _, ok := strings.Cut(part, "AS gone")
 		if !ok {
 			continue
@@ -291,12 +295,12 @@ func TestSearchFilterCopies(t *testing.T) {
 		}
 	}
 	if flags != 2 {
-		t.Fatalf("found %d gone flags, want 2 (SearchMessages, SearchThreads)", flags)
+		t.Fatalf("found %d gone flags, want 2 (SearchMessagesPage, SearchThreadsPage)", flags)
 	}
 }
 
-// The grouped listing and the conversation use the thread index on 10,000
-// messages in threads of 5.
+// The conversation uses the thread index on 10,000 messages in threads of
+// 5; for the grouped list see TestSearchFilterPlans.
 func TestConversationPlans(t *testing.T) {
 	st, url := storetest.NewWithURL(t)
 	ctx := context.Background()
@@ -363,13 +367,6 @@ ANALYZE;`
 		all, folderAccounts, folders := store.ScopeFolderParams(sc)
 		after, before := sc.Period()
 		cases := map[string]func(q *db.Queries) error{
-			"grouped list": func(q *db.Queries) error {
-				_, err := q.SearchThreads(ctx, db.SearchThreadsParams{
-					Accounts: ids, EnvelopeAccounts: store.ScopeEnvelopeIDs(sc), RowLimit: 51,
-					ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, After: after, Before: before,
-				})
-				return err
-			},
 			// Message 4242's keys as GetConversation passes them, with the
 			// tags of two content keys (#22).
 			"conversation": func(q *db.Queries) error {
@@ -472,15 +469,23 @@ ANALYZE;`
 		page = append(page, fmt.Sprintf("%x", sha256.Sum256([]byte(strconv.Itoa(4000+i)))))
 	}
 	all, folderAccounts, folders := store.ScopeFolderParams(sc.Shared())
+	stores, err := db.New(conn).SearchStores(ctx, db.SearchStoresParams{Accounts: []int64{}, RowAccounts: store.ScopeIDs(sc)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowStores := stores.RowStores
 	plan := explainPlan(t, ctx, conn, func(q *db.Queries) error {
 		_, err := q.ListShareOnlyLocations(ctx, db.ListShareOnlyLocationsParams{
 			Shas: page, SharedAccounts: store.ScopeIDs(sc.Shared()), OwnAccounts: store.ScopeIDs(sc.Own()),
 			ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders,
+			RowStores: rowStores,
 		})
 		return err
 	})
-	if !strings.Contains(plan, "message_locations_sha_idx") {
-		t.Errorf("plan does not use message_locations_sha_idx:\n%s", plan)
+	// One lookup by the hash per row; with the three folders of this seed the
+	// planner also takes the index over folder and hash for it.
+	if !strings.Contains(plan, "sha_idx on message_locations") {
+		t.Errorf("plan does not look up the locations by their hash:\n%s", plan)
 	}
 	if strings.Contains(plan, "Seq Scan on messages") || strings.Contains(plan, "Seq Scan on message_locations") {
 		t.Errorf("plan reads every message or location:\n%s", plan)

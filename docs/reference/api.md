@@ -600,11 +600,11 @@ Query parameters of `GET /api/messages`:
 | `limit` | Page size, 1 to 200, default 50. |
 | `cursor` | The `nextCursor` of the previous page. |
 
-`from`, `to` and `attachment` take at most 200 characters each. All filters
-combine. `400` for a longer value, a `has` other than `attachment`, a
-`group` other than `0` or `1`, a `gone` other than `1`, `true`, `0` or
-`false`, a longer `thread`, an invalid date, or
-`after` later than `before`.
+`q` takes at most 1000 characters, `from`, `to` and `attachment` at most 200
+each. All filters combine. `400` for a longer value, a `has` other than
+`attachment`, a `group` other than `0` or `1`, a `gone` other than `1`,
+`true`, `0` or `false`, a longer `thread`, an invalid date, or `after` later
+than `before`.
 
 The response is `{"messages": [...], "nextCursor": "..." | null}`. Each
 message has `id`, `size`, `subject`, `from`, `sentAt`, `sortAt`,
@@ -613,7 +613,9 @@ with U+E000 (start) and U+E001 (end). When the message itself (subject,
 sender, body) does not match and the text of an attachment does, the row
 has `matchedAttachment: {"part": n, "filename": "..."}`, the matching
 attachment with the lowest part index (as in `parts`; `filename` is empty
-if it has none), and the snippet comes from that attachment's text. With `group=1` each row also has
+if it has none), and the snippet comes from that attachment's text. If the
+snippets of a page take longer than about 10 seconds, the remaining rows show
+the start of the text instead, without marks. With `group=1` each row also has
 `thread` and `count`, the number of the conversation's messages that match;
 `thread=` with the same other parameters lists exactly those. The cursor
 works the same in both modes. A row that `gone=1` would list (with

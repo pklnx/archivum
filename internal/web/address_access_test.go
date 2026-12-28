@@ -125,7 +125,7 @@ func dayRef(s string) *string { return &s }
 // 404 like a message that does not exist; bob, without an entry, sees
 // nothing. The removal takes effect on the next request, and the read is
 // in the owner's Log with address true. Counter-proofs: drop the address
-// arm of ListMessages' scope (search.sql): alice lists nothing; make
+// arm of SearchMessagesPage's scope (text_search.sql): alice lists nothing; make
 // viaLocations ignore ByAddress: the entry lacks address true; cache the
 // scope in the session (skip ViewerScope on the second request): M1 stays
 // visible after the removal.

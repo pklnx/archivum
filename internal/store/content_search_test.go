@@ -322,36 +322,22 @@ func (f *sealedFixture) list(t *testing.T, sf store.SearchFilter) []int {
 // the encrypted account as of the plaintext one, or the documented
 // difference (an infix is not found; a phrase means all its words).
 // Counter-proofs, each applied and run: drop the crypt_version = 0 guard
-// of the plaintext full-text arm in the filters of SearchMessages ("q
+// of the plaintext full-text arm in the filters of SearchMessagesPage ("q
 // negated word" lists 3, whose empty search vector matches, and
 // TestSearchFilterCopies fails); drop the status guard of the attachment
-// token arm of AttachmentMatches ("q negated, attachment without text"
+// token arm in the filters ("q negated, attachment without text"
 // lists 4 through its failed attachment); compare the OR of every key's
 // query instead of the row's own (drop the array_position arm: "q negated
 // word" lists 3, under the first key, through the second key's query);
 // use only the current key (every row under the first key is missed: "q
 // word", "rotation"); do not cut query words to 24 characters ("from:
 // long word" misses 5).
-//
-// Every case runs twice: with the attachment and envelope matches found
-// first as lists (att_shas, to_shas), and with each message's
-// attachments and envelopes checked instead (att_walk, to_walk; "walks",
-// no list taken). Counter-proofs of the walks, each applied to the four
-// filter copies and run: drop the status guard of the sealed arm of
-// att_walk ("walks/q negated, attachment without text" lists 4 through
-// its failed attachment); switch that arm off ("walks/q word in an
-// attachment" misses 1); switch off the rcpt_tokens arm of to_walk
-// ("walks": to:geheimbcc misses 21).
+// Of the attachments and envelopes, each applied to SearchMessagesPage:
+// drop the status guard of the sealed attachment arm ("q negated,
+// attachment without text" lists 4 through its failed attachment); switch
+// that arm off ("q word in an attachment" misses 1); switch off the
+// rcpt_tokens arm (to:geheimbcc misses 21).
 func TestSearchSealed(t *testing.T) {
-	t.Run("lists", testSearchSealed)
-	t.Run("walks", func(t *testing.T) {
-		defer store.SetMaxAttachmentMatches(0)()
-		defer store.SetMaxEnvelopeMatches(0)()
-		testSearchSealed(t)
-	})
-}
-
-func testSearchSealed(t *testing.T) {
 	f := newSealedFixture(t)
 	cases := []struct {
 		name   string
@@ -473,7 +459,7 @@ func TestSearchSealedSnippets(t *testing.T) {
 // TestSearchSealedMixedScope: a scope with encrypted and plaintext
 // accounts lists each message once and uses both arms; an account during
 // its conversion (rows of both forms in its store) is searched in both.
-// Counter-proof: drop the token arm of q in SearchMessages' filters (and
+// Counter-proof: drop the token arm of q in SearchMessagesPage's filters (and
 // TestSearchFilterCopies fails as well): conv misses 5.
 func TestSearchSealedMixedScope(t *testing.T) {
 	f := newSealedFixture(t)

@@ -138,6 +138,20 @@ group only with its own store and no holding (`account_move_blocker`,
 `'separate'` and `'split'`; the deferred triggers refuse with `KA002`).
 `StoreSharing` lists every row or file that two groups' stores share.
 
+`messages.search_store` (migration `00064_search_store`) names the store a
+row belongs to in a [search](#search) when that is not its own: only a row
+of a retired store has one, the single store that holds it. NULL is the
+row's own store. `coalesce(search_store, store_id)` is the row's **prefix**.
+Triggers keep the two copies of it, so that no writer names them:
+`attachment_texts.search_store` equals that of the message, and
+`store_holdings.search_store` is the prefix of the row held
+(`messages_search_store` clears it when a row changes store,
+`messages_search_store_follow` carries a change on, and a text or a holding
+takes it when it is written). The migration sets it for the rows with one
+holder; later the storage split does (below). A row several stores hold
+keeps its own store until the split has given each its own copy, or for as
+long as its file is missing.
+
 The **storage split** and the **separation** (part 3, `internal/archive/split.go`,
 `internal/store/split.go`, migration `00049_store_split`) end that reuse.
 Both settle one row per transaction with `SettleRow`, under the shared
@@ -157,15 +171,21 @@ wait for days, or for good with OCR off): the transaction locks such jobs
 (`LockQueuedOCRJobs`, so a claim, `SKIP LOCKED`, passes over them until
 it ends) and a move re-keys them; a copy whose texts still wait for OCR
 gets its own job (`queueMovedOCR`, `PriorityBackfill`). The split (`store_split`, key `v1`) walks the rows of
-retired stores; progress is in `store_split_state` and
+retired stores; a row with a single holder is not copied but assigned to it
+(`AssignSearchStore`, under the shared blob lock and the row's lock; it
+needs no file). The split is pending while a row of a retired store has
+another prefix than one of its holders (`SplitPending`, through
+`store_holdings_search_idx`): asked at the start of `serve` and `worker`,
+and at the end of a purge and of a deletion run, which can leave a shared
+row to one holder. Progress is in `store_split_state` and
 `store_split_groups`. A store switch (`store_switch`, plpgsql: the account
 `FOR UPDATE`, a new store, the retired rows `FOR NO KEY UPDATE`, the
 account's locations `FOR UPDATE`, the new store's holdings, the group
-store's holdings reduced) moves an account to its own store; it is
-recorded in `store_separations` and followed by a `store_separate` job
+store's holdings reduced) moves an account to its own store; it is recorded
+in `store_separations` and followed by a `store_separate` job
 (`a<account>`). A waiting group's choice "off" queues `store_separate`
-`g<group>`, which switches each account, retires the group store and
-queues the split. No row is deleted by either job.
+`g<group>`, which switches each account, retires the group store and queues
+the split. No row is deleted by either job.
 
 A hash can so have several **copies**, one per store:
 
@@ -199,8 +219,8 @@ A hash can so have several **copies**, one per store:
   group's store to a store of an account in that group. The preview counts
   and sizes per hash.
 - **Walkers.** Every batch walker pages by `(sha256, store_id)` (or with the
-  store as the last key column), so a page boundary between two copies of a
-  hash loses neither: verify's row walk, reindex, deletion candidates, due
+  store as the last key column, or the store first for reindex), so a page
+  boundary between two copies of a hash loses neither: verify's row walk, reindex, deletion candidates, due
   file removals, the attachment backfill and repair, and the conversion of
   old fills.
 - **Attestations.** A leaf stays `(seq, sha256)`. Each copy is a row with
@@ -246,13 +266,12 @@ checks the plans, and a new query for a scope that compares a hash fails
 The message a conversation is asked for is found the same way. A list with
 `thread=` and a key in the form of a hash runs only if the scope sees a
 message with this hash, or if a message has this text as its thread ID
-(`HashIsThreadID`). So a hash nobody has and one only others have cost the
-same, unless a message has this text as its thread ID; then the list runs as
-for any other thread key. The other members of a conversation are found by
+(`HashIsThreadID`). The other members of a conversation are found by
 their links (see [Conversations](#conversations)). The marks for messages
 seen only through a share (`ListShareOnlyLocations`) look up the messages
-just shown by hash and read all their copies; starting from the reader's
-folders would cost many times more (pklnx/archivum#264).
+just shown by hash, narrowed to the stores the reader's rows can lie in
+(`SearchStores`), rather than starting from the reader's folders
+(pklnx/archivum#264).
 
 ### UIDVALIDITY and counts
 
@@ -294,8 +313,10 @@ Fields extracted in `BuildMeta` thus apply to imported mail too.
 (`store.IndexVersion`, currently 3). Sync and import write the current
 version. A migration that needs new extracted fields adds columns without
 filling them; existing rows keep their lower version, and `reindex` walks
-them in primary-key order, 200 per transaction, and fills them from the
-stored files. Its update only touches rows below the current version, so it
+them store by store, 200 per transaction, and fills them from the stored
+files. The rows of one store share pages of the search indexes, so this
+writes far fewer pages than a walk by hash. Within a transaction the rows
+are locked by hash, like those of a deletion batch. Its update only touches rows below the current version, so it
 never overwrites a row that a sync stored meanwhile. An advisory lock
 (class `mc`) keeps a second reindex out. A later extraction bumps
 `IndexVersion` and adds its fields to the same pass.
@@ -1133,12 +1154,13 @@ table, column, row or location and the content key id, never content.
   00033 on `body_text`); version 1 has its key id, sealed value and tokens,
   and every plaintext content column NULL, `''` or `'{}'`. Any other
   version is refused. So the generated `search` column of a sealed row is
-  empty and the trigram indexes hold nothing of it.
+  empty, and its [search keys](#search) come from its tokens alone.
 - Partial indexes `WHERE crypt_version > 0`, empty until an account is
-  switched on: GIN on `tokens` (messages and attachment texts) and
-  `rcpt_tokens`, B-trees on `id_tag`, `in_reply_to_tag` and `crypt_key_id`
-  (each table), GIN on `reference_tags`. `messages_thread_idx` is rebuilt on
-  `COALESCE(thread_id, thread_tag, sha256)` (see [Conversations](#conversations)).
+  switched on: B-trees on `id_tag`, `in_reply_to_tag` and `crypt_key_id`
+  (each table), GIN on `reference_tags`. The tokens are in the search
+  indexes of all rows since 00065. `messages_thread_idx` is rebuilt on
+  `COALESCE(thread_id, thread_tag, sha256)` (since 00066 with the store, see
+  [Conversations](#conversations)).
 - **Triggers** (`content_row_guard` on messages and attachment texts,
   `envelopes_content_guard`, `message_locations_content_guard`):
   - a sealed row only in an account's own store (`message_stores.account_id`
@@ -1242,7 +1264,7 @@ decision: PostgreSQL quotes a refused row in its own log.
   store `FOR KEY SHARE`, the locations, then the message row `FOR SHARE`;
   the texts take the row's form.
 - **Reindex** (`SetIndexData`): the accounts of the batch's account stores
-  `FOR KEY SHARE`, then each row `FOR NO KEY UPDATE`; a sealed row's
+  `FOR KEY SHARE`, then each row `FOR NO KEY UPDATE`, by hash and store; a sealed row's
   `sealed_meta` is opened, its index fields replaced, and it is sealed
   again under the current key with new tokens and tags.
 - **Envelopes** (`ReceiveMessage`): the account of the location's store
@@ -1302,9 +1324,9 @@ before.
 
 ### Search and holds on tokens
 
-Every search predicate on a content column has two arms (`search.sql`, the
-four filter copies, which `TestSearchFilterCopies` keeps equal; the
-attachment and envelope matches in `attachments.sql` and `search.sql`): a
+Every search predicate on a content column has two arms (the four
+filter copies in `text_search.sql`, which `TestSearchFilterCopies` keeps
+equal, and the attachment snippets in `attachments.sql`): a
 plaintext arm guarded by `crypt_version = 0`, as before, and a token arm
 guarded by `crypt_version > 0`, which uses the partial indexes of the sealed
 rows. A sealed row has an empty `search` vector and NULL short fields, so
@@ -1342,11 +1364,12 @@ own form.
   `status IN ('ok', 'truncated')` instead of `body_text IS NOT NULL`, which
   is NULL for every sealed text: a failed extraction has only the file
   name's `a` tokens, and a negation would match it.
-- **Snippets.** With a query, `SearchMessages` and `SearchThreads` return
-  `sealed_body` of the sealed rows on the page; Go opens the bodies, and the
-  texts of sealed attachments that `AttachmentSnippets` returns with their
-  sealed values, and one statement (`Headlines`) runs `ts_headline` over
-  them as parameters, with the marks of the plaintext snippets. Nothing is
+- **Snippets.** With a query, `SearchMessagesPage` and `SearchThreadsPage`
+  return `sealed_body` of the sealed rows on the page; Go opens the bodies,
+  and the texts of sealed attachments that `AttachmentSnippets` returns with
+  their sealed values, and one statement (`Headlines`) runs `ts_headline`
+  over them as parameters, with the preview query, the limits and the marks
+  of the plaintext snippets ([Search](#search), "Snippets"). Nothing is
   stored or logged.
 - **Threads and conversations.** The thread key is
   `COALESCE(thread_id, thread_tag, sha256)`. `GetConversation` opens the
@@ -1378,7 +1401,7 @@ anything is deleted.
 **The matches of legal holds** are never narrowed by encryption (`content_holds.go`).
 `matchFilterHolds` builds each hold's scope as before (`holdScope`: the
 owners' own accounts through `OwnerScope`, `Only` for an account hold,
-`WithoutEnvelopes`), runs its filter through `SearchMessages` with the
+`WithoutEnvelopes`), runs its filter through `textPage` with the
 plaintext arms only, and then matches the sealed rows of all holds in one
 pass:
 
@@ -1412,16 +1435,14 @@ pass:
 - **Without a negation** (the usual hold: a word, a name, several words),
   before the walk: one statement per hold and content key for the whole
   pass (`SealedHoldHits`) finds the sealed rows of the hold's stores whose
-  tokens match, through `messages_tokens_idx` and
-  `attachment_texts_tokens_idx` (an attachment text only with text and a
-  location of the store's account that shows it). A query over tokens has
-  no weights or phrases, so the bitmap scan needs no recheck and reads no
-  row's tokens. Its plan is fixed in its transaction (`LocalTokenLookup`:
-  no sequential or plain index scan, `work_mem` 32 MB for an exact bitmap,
-  and the key and store conditions as expressions): the planner cannot
-  estimate a token's frequency and otherwise walks
-  `messages_crypt_key_idx`, reading every row's tokens, about 8 times as
-  slow for a word in every message. Go keeps the rows found as a set per
+  tokens match, through the keys `x` of `messages_keys_idx` and
+  `attachment_texts_keys_idx` ([Search](#search); an attachment text only
+  with text and a location of the store's account that shows it). A query
+  over keys has no weights or phrases, so the bitmap scan needs no recheck.
+  A row whose keys do not fit (`!`) comes back for every word, and its
+  tokens decide. The statement runs with the settings of a search
+  (`LocalSearch`): `work_mem` 32 MB for an exact bitmap, since a lossy one
+  computes the keys of every row on its pages again. Go keeps the rows found as a set per
   store and row, a bit per hold, and each batch passes the batch's rows
   of each hold (`hits`), which the statement looks up in a hashed subplan;
   the per-row token arms are evaluated only for the holds that need them
@@ -1527,12 +1548,13 @@ bench below).
 
 **Plaintext matching without snippets (pklnx/archivum#95).** The plaintext
 pass reads only each row's hash and sort time, so `matchHold` pages through
-`holdPage`: the same filter, with the attachment and envelope matches of
-`searchParams`, but with `no_summary` set, which leaves out the snippet
-(`ts_headline`), `sealed_body` and `text_match` of the select list, and
-with no `AttachmentSnippets`, sealed summaries or `Headlines` in Go. Listings
+`holdPage`: the same filter as a list, on the same path
+([Search](#search)), but with `no_summary` set, which leaves out the
+beginning of the body, `sealed_body` and `text_match` of the select list, and
+with no `TextSnippets`, `AttachmentSnippets`, sealed summaries or `Headlines`
+in Go. Listings
 keep all of them. `TestHoldMatchCost` (`internal/store/hold_match_cost_test.go`)
-measured one account hold over 1,000,000 plaintext messages (built with the
+measured, before the search per message store, one account hold over 1,000,000 plaintext messages (built with the
 mail model above and loaded with `COPY`) on PostgreSQL 18.7 limited to 2
 cores and 4 GB, before and after the change, 3 runs each. Before and After
 are the medians of the 3 runs. Under search statements, the frequent word
@@ -1544,10 +1566,10 @@ storing the matches is the range over all runs of both versions:
 | A word in 98 % of the bodies | 980,000 | 3 min 35 s | 1 min 43 s | 2 min 57 s → 1 min 8 s | 33 to 47 s either way |
 | A word only in 33,334 attachment texts | 33,334 | 2 min 4 s | 2 min 6 s | 55 s to 1 min 11 s → 48 s to 1 min 19 s | 3 to 5 s |
 
-The frequent word gains about half its time. The attachment-only word walks
+The frequent word gains about half its time. The attachment-only word walked
 all rows to check their attachments (more than 5,000 attachment matches),
-and runs `AttachmentMatches` again on each of its 67 pages (35 to 57 s a
-run); only its attachment snippets, 4 to 5 s a run, are gone, which is
+and looked for the matching attachments again on each of its 67 pages (35 to
+57 s a run); only its attachment snippets, 4 to 5 s a run, are gone, which is
 within the spread of its runs (1 min 26 s to 2 min 19 s on a shared host).
 The time by statement is the time from the previous statement's end, so it
 also holds the Go time between them. Derived from these figures: on the
@@ -2314,8 +2336,8 @@ when it comes back, to `now()`. `UpsertLocation` clears `gone_at`, for a
 
 A message is **gone** for a user when it has locations in the user's IMAP
 accounts and all of them have `gone_at` set. The `gone` search filter
-starts from the partial index `message_locations_gone_idx` (only gone rows)
-and checks each candidate's present locations through
+starts from the partial index `message_locations_gone_idx` (only gone rows;
+`GoneCandidates`) and checks each candidate's present locations through
 `message_locations_sha_idx`, so it never reads all locations;
 `TestSearchFilterPlans` checks the plan. `TestReconcileCost`
 (`MAIL_ARCHIVE_BENCH=1`) measures time and peak heap for 100,000 and
@@ -2371,11 +2393,24 @@ overwrites a password set at the same moment.
 ## Search
 
 `messages.search` is a generated `tsvector` that combines the `simple`,
-`german` and `english` configurations over subject, sender and body text,
-with a GIN index. Queries use `websearch_to_tsquery` in all three
-configurations; subject and sender also match as substrings through
-`pg_trgm`. Results are ordered by date and paginated with a keyset cursor
-(date, SHA-256), so deep pages stay fast.
+`german` and `english` configurations over subject, sender and body text.
+Queries use `websearch_to_tsquery` in all three configurations; subject and
+sender also match as substrings. Recipients and attachment names are not in
+the `tsvector`: the filters `from`, `to` and `attachment` are `ILIKE`
+substring matches, `to` on To and Cc joined by a newline and on the
+envelopes of the reader's own journal accounts. **Attachment text** is in
+`attachment_texts`, with its own `tsvector` (the same three configurations):
+adding it to `messages.search` would rewrite every message row and share
+PostgreSQL's 1 MB limit of one `tsvector` with the body. A match is per
+document: all words in the message, or all in one attachment, negations
+included, and an attachment counts only through a location of the scope whose
+`attachment_text_ok` is set (see
+[Attachment text per location](#attachment-text-per-location)). Attachment
+text matches words, not substrings. A filter hold matches as its owner
+(`OwnerScope`), so the owner's locations decide. Results are ordered by date
+and paginated with a keyset cursor (date, SHA-256), so deep pages stay fast.
+The web UI parses prefixes such as `to:` from the search field
+(`web/src/searchSyntax.ts`); the server only sees API parameters.
 
 **Size.** PostgreSQL refuses a `tsvector` over 1,048,575 bytes. `fitText`
 (`internal/store/fittext.go`) runs before the transaction of every write of a
@@ -2397,37 +2432,170 @@ for a delivery it is storing, so it can take that long too; under Docker
 `stop_grace_period` ends the process first, and the sender, which got no
 answer, tries again.
 
-Recipients and attachment names are not in the `tsvector`. The filters
-`from`, `to` and `attachment` are `ILIKE` substring matches with trigram
-indexes; `to` uses one index over To and Cc joined by a newline. A partial
-index on `(sort_at, sha256) WHERE has_attachment` serves `has:attachment`
-without a query. The web UI parses prefixes such as `to:` from the search
-field (`web/src/searchSyntax.ts`); the server only sees API parameters.
+**One path.** Every list of messages or conversations and every legal hold
+with a search filter, with or without a text, runs `textPage`
+(`text_search.go`, `queries/text_search.sql`): it reads candidates from
+indexes that are divided by message store, and a page statement with the
+complete filter block decides each of them.
 
-**Attachment text** is in `attachment_texts`, with its own `tsvector` (the
-same three configurations) and GIN index, not in `messages.search`: adding
-it there would rewrite every message row and share PostgreSQL's 1 MB limit
-of one `tsvector` with the body. A query first runs `AttachmentMatches`:
-the messages of the viewer's scope with an attachment whose text matches,
-up to 5,000 (`maxAttachmentMatches`). The query arm of the filter (all four
-copies in `queries/search.sql`) then also matches `m.sha256 = ANY
-(att_shas)`, which keeps a BitmapOr through `messages_pkey`; with more
-matches, `att_walk` checks each walked message's attachments through
-`attachment_texts_pkey` instead, as `to_walk` does for envelopes. So a
-match is per document: all words in the message, or all in one attachment,
-negations included. Both arms, and `AttachmentSnippets`, match only through
-a location of the scope whose `attachment_text_ok` is set (see
-[Attachment text per location](#attachment-text-per-location)); a filter
-hold matches as its owner (`OwnerScope`), so the owner's locations decide. There are no trigram indexes on attachment text, so it
-matches words, not substrings.
+**Search keys** (migration `00065_search_keys`). Three GIN indexes hold, per
+row, the `tsvector` of `message_search_keys`, `attachment_search_keys` or
+`envelope_search_keys`. Every key begins with the row's prefix, the
+[message store](#message-stores) it belongs to, and for an envelope with its
+account:
+
+| Key | On | Found by |
+|---|---|---|
+| `<store>t<lexeme>` | each lexeme of `search` | the free text |
+| `<store>s…`, `f…`, `r…`, `a…` | the run of up to three characters at every position of the lower-cased subject, sender, recipients and attachment names | the substring filters, and the free text on subject and sender |
+| `<store>x<token>` | each token of a sealed row | the same filters over [tokens](#search-and-holds-on-tokens) |
+| `<store>*` | every row | negations, empty values, lexemes over 2,000 bytes, and alternatives whose first part alone exceeds `maxArmKeys` (64) lexemes |
+| `<store>!` | with `<store>*` instead of the other keys, on a row whose keys exceed 1,000,000 bytes or 2,040 bytes in one key (within a `tsvector`'s 1 MB and 2,046-byte limits) | every query |
+
+So a search asks only for keys with the scope's store prefixes (and, for
+envelopes, the reader's own journal accounts). An index only finds
+candidates: a key may match too much, never too little
+(`TestSearchKeysCoverILike`). The functions never raise, because an error
+would refuse the mail (`TestSearchKeysNeverFail`), use only `pg_catalog`, and
+are `PARALLEL UNSAFE`, so that no index build, on a restore or a `REINDEX`
+either, needs the temporary files of parallel workers. Expression statistics
+are turned off (`STATISTICS 0`). The two indexes that a save writes use
+`fastupdate = off`, so each save writes its own keys without flushing a
+pending list under the blob lock; `attachment_texts_keys_idx` is written by a
+background job and keeps the default setting.
+
+**One search** (`textSearcher`), in one read-only `REPEATABLE READ`
+transaction, so that a row that moves to another store between two
+statements is neither missed nor listed twice:
+
+1. `LocalSearch` sets the plan settings: no JIT, no sequential scan, a plan
+   for the values of each call, and `work_mem` 32 MB for exact bitmaps.
+2. `SearchStores` reads the prefixes of the scope's stores and the stores
+   its rows can lie in (`row_stores`).
+3. Accounts the reader may open only in part (by address, by chosen
+   folders, within a period) collect the messages the reader may open
+   (`VisibleByAddress`, `VisibleByFolder`, `VisibleByPeriod`), up to
+   `maxAddressMatches` (20,000) across all such accounts together; above
+   that limit they use the per-store indexes and the page statement filters
+   every candidate (see [Login](../reference/security.md#login)).
+   The result is the same, with one exception. Two copies of a message
+   without a `Date` header can have different dates. If the copy in an
+   account read in part lies outside the date filter, it does not count
+   there, so a copy in an account read in full is found by its own texts
+   only: for a word in an attachment, not before that text is searchable there.
+   The filter "only in the archive" without a text does not list such a
+   message if only the copy in the account read in part is gone.
+   In a list without a text and without that filter, an account limited only
+   by a period is read by date within the period (`TestListPeriod`). An
+   account with chosen folders and a period must be collected in step 3 when
+   `has_attachment` (`TestLimitedReaders`) or a thread filter
+   (`TestLimitedConversation`) is set; without either, it is read by date for
+   up to two rounds first, and if the page is not yet full, collected once
+   through `VisibleByPeriod` within the same `maxAddressMatches` limit
+   (`TestListFoldersAndPeriod`).
+4. `TextCandidates` returns the next candidates by date, hash and store,
+   from the messages' keys and those of their attachment texts and
+   envelopes; `GoneCandidates` does so for the filter "only in the archive"
+   without a text, and `ScopeNewest` for the list without either: the newest
+   messages of each prefix, by `messages_store_sort_idx` (or
+   `messages_thread_idx` with a thread filter).
+   No statement of a search may read `messages` through an index without the
+   store (such as `messages_sort_idx` or `messages_attachment_sort_idx`).
+   `messages_store_sort_idx` and `messages_thread_idx` index the date as
+   `GREATEST(sort_at, '-infinity')` (00066), which equals `sort_at`;
+   `ScopeNewest`, `VisibleByPeriod` and `CountThreadPageMatches` write those
+   date bounds with that expression so they do not match
+   `messages_sort_idx` (`TestListReadsOwnStoresOnly`), `SearchThreadsPage`
+   does the same (`TestListPeriod`), and `ScopeNewest` writes
+   `has_attachment::int > 0` so it does not match
+   `messages_attachment_sort_idx` (`TestListReadsOwnStoresOnly`).
+   In a list of one folder without a text or "only in the archive", only
+   accounts with a readable folder of that name are kept (`FoldersByName`),
+   and step 3 narrows accounts with chosen folders to it (`TestListFolder`).
+   If two rounds by date do not fill the page, among the remaining indexed
+   accounts the smallest of those folders give their messages up to
+   `maxAddressMatches` together (`FolderSizes`, `FolderMessages`), except
+   that `FolderMessages` must not be used when the scope has a period
+   (`TestListFolder`), when a thread filter is set, or on accounts read by
+   address; folders not collected there are filtered in `ScopeNewest`.
+   Before step 4 of any list without a text or "only in the archive",
+   `LocalList` switches bitmap scans off so `ScopeNewest` walks
+   `messages_store_sort_idx` (or `messages_thread_idx`) in order on
+   scattered tables (`TestListByDate`); `LocalList` is not run for a list
+   with "only in the archive", and must not run for a search with a text
+   (`TestSearchFilterPlans`) or before step 3's `VisibleByAddress`
+   (`TestListFolder`).
+   A query over the keys has a limited size (`maxArmKeys`, `maxQueryKeys`):
+   it asks for a long text by its beginning, and many alternatives become
+   several queries. Step 5 applies the whole filter
+   (`TestLongTextSearch`).
+5. `SearchMessagesPage` or `SearchThreadsPage` applies the filters to them.
+   Steps 4 and 5 repeat, with four times as many candidates each time (at
+   most 5,000), until the page is full.
+6. The [snippets](#snippets) of the full page.
+
+Every lookup by hash in these statements must sit behind an `OFFSET 0` fence
+and be limited by store: `message_locations` and `attachment_texts` lookups
+name `row_stores` (or the row's own `store_id`), and `messages` lookups must
+name a single `store_id` (the candidate's own or one found through
+`message_locations`), never `ANY (row_stores)` (`TestCopiesByLocation`).
+`TestSearchReadsOwnStoresOnly` checks which rows a search reads,
+`TestTextSearchEqual` and `TestListEqual` compare random
+filters with the filter block applied to every row, and
+`TestSearchFilterPlans` checks the plans.
 
 Both listing queries also return `text_match`: the query arm without its
 attachment part, in the SELECT list and not in the filter block. For the
 page's rows where it is false, `AttachmentSnippets` takes the matching
 attachment with the lowest part index (one lookup per hash through
 `attachment_texts_pkey`, again limited to the scope's accounts) and its
-`ts_headline`, which replace the body snippet; the API names that
-attachment as `matchedAttachment`.
+snippet instead of one of the body; the API names that attachment as
+`matchedAttachment`.
+
+<a id="snippets"></a>
+**Snippets.** The page statements make none. When the page is full, three
+statements run `ts_headline`, each at most once per page:
+`AttachmentSnippets`, `TextSnippets` for the other plaintext rows, and
+`Headlines` for sealed texts. `ts_headline` turns its query into lists that
+each need a word of the text. An OR multiplies the lists of its sides, and a
+search is an OR of three configurations, so the search's own query can take
+minutes and all memory on one short message. So can a word that is repeated:
+`ts_headline` stores an entry for each word of the text and each occurrence of
+it in the query. Four things bound this:
+
+- **The preview query** (`previewQuery`, `internal/store/preview.go`) is
+  built from what `SearchText` returned. Negated words are dropped: they give
+  no list, so an excluded word that a message has in another form is not
+  marked. Alternatives of equal words are merged, and the words all
+  alternatives have in common are taken out in front. Each word keeps its
+  number of occurrences, because `ts_headline` shortens the passage by them.
+  The result is used if it has at most 64 lists, at most 32 lists per word of
+  the smallest remaining alternative, 96 words, 24 of them in phrases, and 12
+  occurrences of any one word. Otherwise the German part alone is tried with
+  the same limits, and otherwise the query is any of the first 32 different
+  words. Within the limits the preview is exactly the one of the search's own
+  query, apart from negated words (`TestPreviewSame`). Up to four different
+  words without punctuation are within them. Hyphenated words, addresses and
+  URLs count as phrases; two or three of them can already exceed the limit on
+  words in phrases, and the German part alone then makes the preview. Longer
+  searches can show another matching passage. Which messages are found does
+  not depend on it.
+- **Time.** After 10 seconds (`previewBudget`) a statement gives the remaining
+  rows the first 240 characters of their text. The budget is checked between
+  rows, so a statement can take one text longer; on texts of 256 KiB made for
+  it, one took about 5 seconds and up to 100 MB (measured, not proven). It
+  counts per statement, so a page with slow rows of all three kinds can take three times
+  as long. There is no statement timeout: it would turn a slow search
+  into an error, and PostgreSQL's text parser does not react to it.
+- **Old text.** All three statements put a blank after every 510 printable
+  ASCII characters without one, and into `<!--`, as `mime.IndexText` does
+  before a text is stored. That is only for text stored before 1.16.1, which
+  can lack the blanks: the parser's time grows with the square of such a
+  stretch. On newer text it changes nothing.
+- **The search text** has at most 1,000 characters (`handleListMessages`),
+  since every statement parses it with the same parser.
+
+`TestHeadlineTexts` lists the calls of `ts_headline` and what they get.
 
 The text is extracted by two job kinds (`internal/archive/attachments.go`):
 - **`attachment_text`** (key and `message_sha256` = the message,
@@ -2585,10 +2753,10 @@ skips a failed copy and `status` does not count it as pending.
 `thread_id` is the first `References` ID, else `In-Reply-To`, else the own
 `Message-ID` (`archive.threadID`). Queries group by the thread key
 `COALESCE(thread_id, thread_tag, sha256)`, so a message without IDs is its
-own thread, and use `messages_thread_idx` on that key with
-`(sort_at, sha256)`. `thread_tag` is the keyed tag of a sealed row's thread
-ID ([Content encryption](#content-encryption)); it is NULL on every
-plaintext row, where the key is the one of before. The
+own thread, and use `messages_thread_idx` on that key, the prefix of the row
+(see [Search](#search)) and the date and hash. `thread_tag` is the keyed
+tag of a sealed row's thread ID ([Content encryption](#content-encryption));
+it is NULL on every plaintext row, where the key is the one of before. The
 thread ID depends only on the message bytes, which fits the global
 deduplication: the row is shared, only its visibility differs per user.
 There is no subject threading and no tree walk, so cycles cannot occur.
@@ -2609,13 +2777,20 @@ per account, and every intake would pay for it (pklnx/archivum#264). `GetConvers
 values from the opened message and passes them, with their tags for sealed
 rows ([Search and holds on tokens](#search-and-holds-on-tokens)).
 
-The grouped list (`SearchThreads`) walks the date order and keeps a message
-only if no newer message of its thread passes the same filters
-(`NOT EXISTS` over the thread index), so it stops after a page like the
-plain list. `CountThreadMatches` counts the matches for the rows of a page.
+The grouped list (`Store.SearchThreads`) takes the candidates of a
+[search](#search), newest first, and `SearchThreadsPage` keeps one only if
+no newer message of its thread passes the same filters (`NOT EXISTS`).
+`CountThreadPageMatches` counts the matches for the rows of a page (without
+the `gone` filter). Both must query `messages_thread_idx` limited to the
+thread key, the scope's store prefixes (`prefixes`;
+`TestSearchReadsOwnStoresOnly`) and the date bounds (`TestListPeriod`),
+select only thread rows that pass the scope's location and folder rules
+behind an `OFFSET 0` fence, and apply the filter block outside that fence
+to the visible rows only (`TestLimitedConversations`).
+
 sqlc has no fragments, so the filter predicate exists four times in
-`search.sql`, between `filters:begin` and `filters:end` comments;
-`TestSearchFilterCopies` keeps the copies equal and
+`text_search.sql`, between `filters:begin` and `filters:end` comments;
+`TestSearchFilterCopies` keeps the copies equal, and
 `TestSearchThreadsParity` checks grouping against the plain list.
 
 ## Audit log

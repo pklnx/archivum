@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -28,8 +29,8 @@ import (
 // row's sealed_meta once in Go (never sealed_body or attachment texts),
 // and has one statement per batch evaluate every hold whose scope holds
 // the store's account (MatchSealedHolds). The full text of a q without a
-// negation, the usual hold, is looked up once per pass through the token
-// indexes (SealedHoldHits), so the pass reads no row's tokens for it; only
+// negation, the usual hold, is looked up once per pass through the search
+// keys (SealedHoldHits), so the pass reads no row's tokens for it; only
 // a negated q is evaluated on each row's tokens. Each hold's scope is the one its
 // plaintext matching uses (holdScope): its owners' own accounts, never
 // envelopes, and attachment text only through a location with
@@ -39,15 +40,19 @@ import (
 // evaluates. A variable for tests.
 var sealedHoldBatch = 2000
 
+// sealedHoldLookup: a test turns it off to compare the lookup of a full
+// text with the walk that reads every row's tokens.
+var sealedHoldLookup = true
+
 // sealedHold is one hold as the sealed pass evaluates it.
 type sealedHold struct {
 	id       int64
 	bit      int // its index in the pass, its bit in hits
 	accounts map[int64]bool
-	p        db.SearchMessagesParams // its patterns, as the plaintext search builds them
-	hasQ     bool                    // the filter has a q
-	full     *tsNode                 // q's full text over words (holdMode); nil if q has no lexemes
-	looked   bool                    // full was looked up through the token indexes (hits)
+	p        db.SearchMessagesPageParams // its patterns, as the plaintext search builds them
+	hasQ     bool                        // the filter has a q
+	full     *tsNode                     // q's full text over words (holdMode); nil if q has no lexemes
+	looked   bool                        // full was looked up through the token indexes (hits)
 }
 
 // hitKey is a sealed row of an account store: the store and the row's
@@ -147,7 +152,7 @@ func (pass *sealedHoldPass) prepare(ctx context.Context) error {
 			full = orNodes(full, &tsNode{op: tsLexeme, lex: termsLeftOut})
 		}
 		pass.holds[i].hasQ, pass.holds[i].full = true, full
-		if full != nil && full.op != tsTrue && !full.hasNot() {
+		if sealedHoldLookup && full != nil && full.op != tsTrue && !full.hasNot() {
 			if err := pass.lookUp(ctx, &pass.holds[i]); err != nil {
 				return fmt.Errorf("legal hold #%d: %w", h.id, err)
 			}
@@ -158,9 +163,10 @@ func (pass *sealedHoldPass) prepare(ctx context.Context) error {
 
 // lookUp finds the sealed rows whose tokens match the full text of h, a
 // query without a negation, under each content key, in the stores of h's
-// accounts: one statement per key for the whole pass (SealedHoldHits).
+// accounts: one statement per content key for the whole pass, with one
+// query over the search keys (text_search.go) per store (SealedHoldHits).
 // The walk then reads no row's tokens for h. A negation is left to the
-// walk, as the token indexes cannot find the rows a word is missing from.
+// walk, as the indexes cannot find the rows a word is missing from.
 func (pass *sealedHoldPass) lookUp(ctx context.Context, h *sealedHold) error {
 	var stores []int64
 	for _, st := range pass.stores {
@@ -177,9 +183,19 @@ func (pass *sealedHoldPass) lookUp(ctx context.Context, h *sealedHold) error {
 	}
 	hits, bit := pass.hits[h.bit/64], uint64(1)<<(h.bit%64)
 	for _, x := range pass.xs {
+		p := db.SealedHoldHitsParams{KeyID: *keyID(x), StoreIds: stores}
+		token := func(l string) string { return x.Token(fieldText, l) }
 		var b strings.Builder
-		h.full.render(&b, func(l string) string { return x.Token(fieldText, l) })
-		rows, err := pass.hitsOf(ctx, db.SealedHoldHitsParams{Query: b.String(), KeyID: *keyID(x), StoreIds: stores})
+		h.full.render(&b, token)
+		p.Query = b.String()
+		for _, st := range stores {
+			// A sealed row lies in the store of its account, so its keys
+			// begin with that store.
+			prefix := strconv.FormatInt(st, 10)
+			keys := keyTreeOf(h.full, prefix, func(l string) string { return "x" + token(l) })
+			p.KeyQueries, p.LargeQueries = append(p.KeyQueries, keys), append(p.LargeQueries, quoteLexeme(prefix+"!"))
+		}
+		rows, err := pass.hitsOf(ctx, p)
 		if err != nil {
 			return err
 		}
@@ -355,19 +371,13 @@ func (pass *sealedHoldPass) walk(ctx context.Context, p db.MatchSealedHoldsParam
 	}
 }
 
-// hitsOf runs SealedHoldHits in a read-only transaction with its plan
-// (LocalTokenLookup).
-func (pass *sealedHoldPass) hitsOf(ctx context.Context, p db.SealedHoldHitsParams) ([]db.SealedHoldHitsRow, error) {
-	tx, err := pass.s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := pass.s.q.WithTx(tx)
-	if err := q.LocalTokenLookup(ctx); err != nil {
-		return nil, err
-	}
-	return q.SealedHoldHits(ctx, p)
+// hitsOf runs SealedHoldHits with the plan settings of a search.
+func (pass *sealedHoldPass) hitsOf(ctx context.Context, p db.SealedHoldHitsParams) (rows []db.SealedHoldHitsRow, err error) {
+	err = pass.s.snapshot(ctx, func(q *db.Queries) error {
+		rows, err = q.SealedHoldHits(ctx, p)
+		return err
+	})
+	return rows, err
 }
 
 // match runs MatchSealedHolds in a read-only transaction without JIT

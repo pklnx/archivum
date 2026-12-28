@@ -95,28 +95,21 @@ func TestSearchAttachmentText(t *testing.T) {
 		{"attachment: names only", store.SearchFilter{Attachment: "Wartungsvertrag"}, []string{}},
 		{"attachment: name", store.SearchFilter{Attachment: "rechnung", Query: "Paletten"}, []string{"pdf"}},
 	}
-	for _, walk := range []bool{false, true} {
-		if walk {
-			// With more matches than the list takes, each message's
-			// attachments are checked instead: the same results.
-			defer store.SetMaxAttachmentMatches(0)()
+	for _, c := range cases {
+		if got := f.search(c.f); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
-		for _, c := range cases {
-			if got := f.search(c.f); !slices.Equal(got, c.want) {
-				t.Errorf("walk %v, %s: got %v, want %v", walk, c.name, got, c.want)
-			}
-		}
-		if got := f.search(store.SearchFilter{Query: "-draft"}); slices.Contains(got, "scan") || !slices.Contains(got, "plain") {
-			t.Errorf("walk %v, only a negation: got %v", walk, got)
-		}
-		// Threads count matches in attachments.
-		rows, err := f.st.SearchThreads(f.ctx, store.SearchFilter{Scope: storetest.Viewer(t, f.st, f.owner), Query: "Rechnung", Limit: 10})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(rows) != 1 || rows[0].Count != 2 {
-			t.Errorf("walk %v, threads: %+v", walk, rows)
-		}
+	}
+	if got := f.search(store.SearchFilter{Query: "-draft"}); slices.Contains(got, "scan") || !slices.Contains(got, "plain") {
+		t.Errorf("only a negation: got %v", got)
+	}
+	// Threads count matches in attachments.
+	rows, err := f.st.SearchThreads(f.ctx, store.SearchFilter{Scope: storetest.Viewer(t, f.st, f.owner), Query: "Rechnung", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Count != 2 {
+		t.Errorf("threads: %+v", rows)
 	}
 }
 
@@ -162,10 +155,7 @@ func TestSearchMatchedAttachment(t *testing.T) {
 		}
 	}
 	viewer := storetest.Viewer(t, f.st, f.owner)
-	for _, walk := range []bool{false, true} {
-		if walk {
-			defer store.SetMaxAttachmentMatches(0)()
-		}
+	{
 		for _, c := range []struct {
 			query   string
 			want    map[string]*store.MatchedAttachment
@@ -189,7 +179,7 @@ func TestSearchMatchedAttachment(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				check(fmt.Sprintf("walk %v, grouped %v, %s", walk, grouped, c.query), rows, c.want, c.snippet)
+				check(fmt.Sprintf("grouped %v, %s", grouped, c.query), rows, c.want, c.snippet)
 			}
 		}
 	}
