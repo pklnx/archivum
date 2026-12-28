@@ -214,7 +214,6 @@ func TestClaimedFillShowsQueued(t *testing.T) {
 	defer cancel()
 	entered := make(chan int64, 1)
 	release := make(chan struct{})
-	ran := make(chan struct{}, 1)
 	f, acc := fillFixtureWith(t, manageOptions{
 		beforeRun: func(hctx context.Context, id int64) {
 			entered <- id
@@ -223,7 +222,6 @@ func TestClaimedFillShowsQueued(t *testing.T) {
 			case <-hctx.Done():
 			}
 		},
-		afterRun: func() { ran <- struct{}{} },
 	})
 	body := f.fillBody("secret")
 	body["excludedFolders"] = []string{"Spam"}
@@ -263,14 +261,9 @@ func TestClaimedFillShowsQueued(t *testing.T) {
 	}
 
 	close(release)
-	select {
-	case <-ran:
-	case <-ctx.Done():
-		t.Fatal("the fill does not finish")
-	}
-	if a := f.account("journal"); a.Sync.State != "idle" || a.Fill == nil || a.Fill.Status != store.FillOK {
-		t.Fatalf("after the fill: state %s, fill %+v", a.Sync.State, a.Fill)
-	}
+	// Wait for idle: a runner tick may claim the new fill before the request
+	// queues it, so one more run follows, which takes the sync lock (#313).
+	f.waitFill("journal", store.FillOK)
 }
 
 // TestBusySinceUsesClaimTime (#187): a sync of this server counts from its
