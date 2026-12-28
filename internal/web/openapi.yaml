@@ -5115,8 +5115,10 @@ paths:
         no other byte. URLs in the mail's CSS are made inert in the served
         HTML (`data:,` in front of every `url()`, `_` before every CSS
         function not known to load nothing). With `images=1`, a mail with
-        inline SVG or MathML (the bytes `<svg` or `<math`, in any case), or
-        whose CSS could still load an image, gets no remote images
+        inline SVG or MathML (the bytes `<svg` or `<math`, in any case),
+        with a tag or an unfinished comment inside text such as `<title>`
+        or `<style>`, with more than 1,000 attributes on one tag, or whose
+        CSS could still load an image, gets no remote images
         (`img-src data:`); the message's `remoteImagesRefused` tells the
         first case in advance. The
         frame needs no request to the parts endpoint; requests it makes to
