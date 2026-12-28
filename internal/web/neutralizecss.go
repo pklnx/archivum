@@ -18,11 +18,13 @@ import (
 // it in Referer with a background, whatever the policy (measured then:
 // neutralizecss_test.go, docs/reference/security.md). No header, <meta> or
 // CSP directive changes that, and img-src governs <img> and CSS images
-// alike. So a served mail may not make such requests: neutralizeCSS makes every URL in its CSS inert. With
-// "Load remote images" a mail with inline SVG or MathML gets no remote
-// images (foreignContent), and for any other mail cssFetchSurvivors checks
-// the served bytes as the browser parses them and refuses remote images if
-// anything is left (remoteImagesRefusal).
+// alike. So a served mail may not make such requests: neutralizeCSS makes
+// every URL in its CSS inert. With "Load remote images" a mail with inline
+// SVG or MathML gets no remote images (foreignContent), and for any other
+// mail cssCouldFetch checks the served bytes without building a document
+// tree and refuses remote images if a tag has too many attributes, if any
+// text does not read the same as markup, or if any CSS could still load
+// something (remoteImagesRefusal).
 
 // neutralizeURLPrefix goes in front of every URL the tokenizer reports
 // (cssURLStart): the URL becomes a data: URL that loads nothing, and the
@@ -36,9 +38,9 @@ const neutralizeFuncMark = "_"
 
 // cssAttrNames are the attributes whose values neutralizeCSS reads as CSS:
 // style, and the SVG presentation attributes (SVG 2, section 6.6, and
-// Chromium's map of them, with the geometry properties), on any element. An
-// attribute missing here is not rewritten, but the parse check reads every
-// attribute of an SVG element, so it fails closed.
+// Chromium's map of them, with the geometry properties), on any element.
+// Outside SVG and MathML (which foreignContent refuses for remote images),
+// only style attributes carry CSS, and cssCouldFetch checks every one.
 var cssAttrNames = func() map[string]bool {
 	m := map[string]bool{}
 	for _, n := range strings.Fields(`style
@@ -66,14 +68,14 @@ var cssAttrNames = func() map[string]bool {
 // else changes. A doc without such a URL or function is returned as is,
 // without a copy.
 //
-// It walks doc with x/net/html's Tokenizer, which models no tree
-// construction: after <noscript> it reads markup, as the sandboxed frame
-// does with scripting off; inside SVG and MathML it still reads <style> as
-// raw text, where the browser reads markup. There, and after a character
-// reference that an insertion would change, the browser's CSS can differ
-// from what the rewrite saw. The rewrite only keeps legitimate mail looking
-// as it should; the guarantee is the refusal of remote images
-// (remoteImagesRefusal: foreignContent, then cssFetchSurvivors).
+// It walks doc with htmlScanner, which keeps nothing of a token and models
+// no tree construction: after <noscript> it reads markup, as the sandboxed
+// frame does with scripting off; where the browser ignores a raw text start
+// tag, inside SVG and MathML <style>, or after a character reference that an
+// insertion would change, the browser's CSS can differ from what the rewrite
+// saw. The rewrite only keeps legitimate mail looking as it should; the
+// guarantee is the refusal of remote images (remoteImagesRefusal:
+// foreignContent, then cssCouldFetch).
 //
 // The insertions hold no white space, "/", "<", ">", "=", quote or "&", and
 // every inserted byte is valid in a tag name, an attribute name, an
@@ -83,83 +85,56 @@ var cssAttrNames = func() map[string]bool {
 // renames, and no element name with meaning, contains "_", ";" or "data:,",
 // so neutralizeHTML stays a fixpoint on the result (FuzzServedMailHTML).
 func neutralizeCSS(doc string) string {
-	var ins []cssInsertion
-	z := html.NewTokenizer(strings.NewReader(doc))
-	off := 0
-	style := false
-	for {
-		tt := z.Next()
-		if tt == html.ErrorToken {
-			break
-		}
-		start := off
-		off += len(z.Raw())
-		wasStyle := style
-		style = false
-		switch tt {
-		case html.StartTagToken, html.SelfClosingTagToken:
-			name, _ := z.TagName()
-			switch string(name) {
-			case "style":
-				style = true
-			case "noscript":
-				z.NextIsNotRawText()
+	return insertInto(doc, func(insert func(at int, text string)) {
+		z := htmlScanner{doc: doc}
+		style := false
+		for {
+			k := z.next()
+			if k == htmlEnd {
+				return
 			}
-			forEachAttrValue(doc[start:off], func(name string, vs, ve int) {
-				if cssAttrNames[name] {
-					ins = cssInsertions(ins, doc[start+vs:start+ve], true, start+vs)
+			start, wasStyle := z.start, style
+			style = false
+			switch k {
+			case htmlStartTag:
+				style = z.raw == "style"
+				if z.raw == "noscript" {
+					z.raw = ""
 				}
-			})
-		case html.TextToken:
-			if wasStyle {
-				ins = cssInsertions(ins, doc[start:off], false, start)
+				forEachAttrValue(doc[start:z.end], func(name string, vs, ve int) {
+					if cssAttrNames[name] {
+						cssInsertions(insert, doc[start+vs:start+ve], true, start+vs)
+					}
+				})
+			case htmlText:
+				if wasStyle {
+					cssInsertions(insert, doc[start:z.end], false, start)
+				}
 			}
 		}
-	}
-	if len(ins) == 0 {
-		return doc
-	}
-	var b strings.Builder
-	b.Grow(len(doc) + len(ins)*len(";"+neutralizeURLPrefix))
-	last := 0
-	for _, in := range ins {
-		b.WriteString(doc[last:in.at])
-		b.WriteString(in.text)
-		last = in.at
-	}
-	b.WriteString(doc[last:])
-	return b.String()
+	})
 }
 
-// cssInsertion is one insertion of neutralizeCSS: text goes before doc[at].
-type cssInsertion struct {
-	at   int
-	text string
-}
-
-// cssInsertions appends the insertions for the CSS in s, which starts at
-// offset base of doc.
-func cssInsertions(ins []cssInsertion, s string, refs bool, base int) []cssInsertion {
+// cssInsertions inserts into the CSS in s, which starts at offset base.
+func cssInsertions(insert func(at int, text string), s string, refs bool, base int) {
 	scanCSS(s, refs, false, func(r cssReport) bool {
 		text := neutralizeFuncMark
 		if r.kind == cssURLStart {
 			text = neutralizeURLPrefix
 			if r.at.bare {
-				text = ";" + text
+				text = ";" + neutralizeURLPrefix
 			}
 		}
-		ins = append(ins, cssInsertion{at: base + r.at.off, text: text})
+		insert(base+r.at.off, text)
 		return true
 	})
-	return ins
 }
 
 // forEachAttrValue calls fn with the lowercase name and the value's span
 // (relative to tag) of every attribute that has a value, in the raw bytes
-// of a start tag as x/net/html's Tokenizer returns it ("<name ...>"). It
-// follows the HTML spec's tag name state and attribute states, which do not
-// depend on context within a tag; character references are left to the
-// caller.
+// of a start tag ("<name ...>"). It follows the HTML spec's tag name state
+// and attribute states, which do not depend on context within a tag;
+// character references are left to the caller.
 func forEachAttrValue(tag string, fn func(name string, vs, ve int)) {
 	i := 1
 	for i < len(tag) && !isTagNameEnd(tag[i]) {
@@ -242,97 +217,22 @@ func forEachAttrValue(tag string, fn func(name string, vs, ve int)) {
 	}
 }
 
-// cssFetchSurvivorsMax bounds what cssFetchSurvivors returns: one is enough
-// to refuse.
-const cssFetchSurvivorsMax = 8
-
-// cssFetchSurvivors parses doc as x/net/html does with scripting off (as
-// in the sandboxed frame) and returns where its CSS could still load
-// something: a URL start or a function break of the tokenizer in
-//
-//   - the style attribute of every element, in every namespace;
-//   - every attribute of an SVG element, except URL attributes (href,
-//     xlink:href, src, srcset), id, class, aria-* and data-*, and names with
-//     a namespace or ":" (xml:space, inkscape:label): Chromium reads CSS
-//     only from presentation attributes, which have plain names;
-//   - the text of every element named style, in every namespace: its direct
-//     text children together, as the browser takes it.
-//
-// This is a superset of the CSS the browser applies. It holds as long as
-// x/net/html builds the tree the browser builds (it does not always in SVG
-// and MathML, which is why foreignContent refuses those mails first), the tokenizer reads CSS as
-// the browser does, and cssSafeFunctions holds only functions that load
-// nothing. Template contents are read too. A doc that x/net/html cannot
-// parse counts as one survivor.
-func cssFetchSurvivors(doc string) []string {
-	root, err := html.ParseWithOptions(strings.NewReader(doc), html.ParseOptionEnableScripting(false))
-	if err != nil {
-		return []string{"parse error: " + err.Error()}
-	}
-	var out []string
-	check := func(where, css string) {
-		scanCSS(css, false, true, func(r cssReport) bool {
-			what := "url(" + r.name
-			if r.kind == cssFuncBreak {
-				what = r.name + "("
-			}
-			out = append(out, where+": "+what)
-			return len(out) < cssFetchSurvivorsMax
-		})
-	}
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if len(out) >= cssFetchSurvivorsMax {
-			return
-		}
-		if n.Type == html.ElementNode {
-			el := n.Data
-			if n.Namespace != "" {
-				el = n.Namespace + " " + el
-			}
-			for _, a := range n.Attr {
-				key := strings.ToLower(a.Key)
-				switch {
-				case a.Namespace == "" && key == "style":
-					check("<"+el+" style>", a.Val)
-				case n.Namespace == "svg" && svgAttrChecked(a.Namespace, key):
-					check("<"+el+" "+key+">", a.Val)
-				}
-			}
-			if n.Data == "style" {
-				var b strings.Builder
-				for c := n.FirstChild; c != nil; c = c.NextSibling {
-					if c.Type == html.TextNode {
-						b.WriteString(c.Data)
-					}
-				}
-				check("<"+el+">", b.String())
-			}
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
-	}
-	walk(root)
-	return out
-}
-
 // foreignContent reports whether doc holds the bytes "<svg" or "<math",
 // ASCII case-insensitive, anywhere: in markup, text, comments or attribute
 // values alike. It returns "svg" or "math" for the first one, else "".
 //
-// Inside inline SVG and MathML the browser builds <style> from its text
-// children, so there the rewrite cannot see the CSS the browser applies,
-// and cssFetchSurvivors stands alone on x/net/html's tree. x/net/html
-// builds a different tree than the browser in foreign content (a <template>
-// in an integration point ends the document; a duplicate attribute with the
-// unquoted value "/" makes a tag self-closing). So a mail with inline SVG
-// or MathML gets no remote images at all (handleMessageHTML). The plain
-// byte scan reads no tree, so no parser divergence can hide such an
-// element: every SVG or MathML element in the tree starts with a tag "<svg"
-// or "<math" (the HTML parser lowercases ASCII tag names only, and a
-// character reference never makes a tag). It may also match where no
-// element is made (a comment, a text "<svg"); that only fails closed.
+// Inside inline SVG and MathML, foreign elements have presentation
+// attributes beyond style, CDATA sections, self-closing tags and HTML
+// integration points where the browser reads tags and <style> elements
+// differently from HTML tokenization (and where x/net/html diverges from
+// browsers as well). Neither neutralizeCSS nor cssCouldFetch models foreign
+// content, so a mail with inline SVG or MathML gets no remote images at all
+// (handleMessageHTML). The plain byte scan reads no tree, so no parser
+// divergence can hide such an element: every SVG or MathML element starts
+// with a tag "<svg" or "<math" (the HTML parser lowercases ASCII tag names
+// only, and a character reference never makes a tag). It may also match
+// where no element is made (a comment, a text "<svg"); that only fails
+// closed.
 func foreignContent(doc string) string {
 	for i := 0; i < len(doc); i++ {
 		j := strings.IndexByte(doc[i:], '<')
@@ -371,27 +271,178 @@ func asciiPrefixFold(s, w string) bool {
 
 // remoteImagesRefusal returns why handleMessageHTML refuses remote images
 // for the served bytes doc, or "" if it allows them: "svg" or "math" for
-// inline SVG or MathML (foreignContent), else "css" when cssFetchSurvivors
-// finds CSS that could still load something.
+// inline SVG or MathML (foreignContent), else "css" when cssCouldFetch
+// refuses them.
 func remoteImagesRefusal(doc string) string {
 	if f := foreignContent(doc); f != "" {
 		return f
 	}
-	if len(cssFetchSurvivors(doc)) > 0 {
+	if cssCouldFetch(doc) {
 		return "css"
 	}
 	return ""
 }
 
-// svgAttrChecked reports whether cssFetchSurvivors reads an SVG element's
-// attribute (namespace, lowercase key) as CSS.
-func svgAttrChecked(ns, key string) bool {
-	if ns != "" || strings.Contains(key, ":") {
-		return false
+// maxCheckedAttrs is how many attributes a tag may have for remote images:
+// x/net/html's Tokenizer keeps some 100 bytes of each.
+const maxCheckedAttrs = 1000
+
+// cssCouldFetch reports whether remote images must stay off for doc (a mail
+// without inline SVG or MathML): its CSS could still load something, or the
+// server cannot check it in bounded memory without a document tree.
+//
+// Outside SVG and MathML, a tag changes how the browser goes on tokenizing
+// in one way only: the start tag of a raw text element (title, textarea,
+// style, script, xmp, iframe, noembed, noframes, plaintext; noscript is
+// read as markup because scripting is off in the frame) switches it to text.
+// Where the browser ignores such a start tag depends on tree construction.
+// Rather than model where, both plainMarkup and readsAsText require every
+// text token to hold only text and complete comments when read once more as
+// markup, ending at the same token boundary. Then both readings reach the
+// element's end tag in the same state and see the same tags after it, so
+// every style attribute and <style> element the browser can apply is one
+// cssCouldFetch has read with scanCSS.
+//
+// plainMarkup checks doc first with htmlScanner (which follows the HTML
+// standard and keeps nothing of a token); tokenizerCouldFetch then checks
+// style attributes (with character references decoded) and <style> text with
+// x/net/html's Tokenizer while walking htmlScanner alongside it, refusing if
+// the two disagree on any token's kind or end (as in 13.2.5.23).
+func cssCouldFetch(doc string) bool {
+	return !plainMarkup(doc) || tokenizerCouldFetch(doc)
+}
+
+func scannerTokenKind(tt html.TokenType) htmlTokenKind {
+	switch tt {
+	case html.TextToken:
+		return htmlText
+	case html.StartTagToken, html.SelfClosingTagToken:
+		return htmlStartTag
+	case html.EndTagToken:
+		return htmlEndTag
+	case html.CommentToken:
+		return htmlComment
+	case html.DoctypeToken:
+		return htmlDoctype
+	default:
+		return htmlEnd
 	}
-	switch key {
-	case "href", "src", "srcset", "id", "class":
-		return false
+}
+
+func tokenizerCouldFetch(doc string) bool {
+	found := false
+	check := func(css []byte) {
+		scanCSS(string(css), false, false, func(cssReport) bool { found = true; return false })
 	}
-	return !strings.HasPrefix(key, "aria-") && !strings.HasPrefix(key, "data-")
+	z := html.NewTokenizer(strings.NewReader(doc))
+	s := htmlScanner{doc: doc}
+	style := false
+	for off := 0; !found; {
+		tt := z.Next()
+		k := s.next()
+		if scannerTokenKind(tt) != k {
+			return true
+		}
+		if tt == html.ErrorToken {
+			return s.end != len(doc)
+		}
+		n := len(z.Raw())
+		if s.end != off+n {
+			return true
+		}
+		wasStyle := style
+		style = false
+		switch tt {
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, more := z.TagName()
+			style = string(name) == "style"
+			if s.raw == "noscript" {
+				s.raw = ""
+			}
+			if string(name) == "noscript" {
+				z.NextIsNotRawText()
+			}
+			for more {
+				var attr, val []byte
+				if attr, val, more = z.TagAttr(); string(attr) == "style" {
+					check(val)
+				}
+			}
+		case html.TextToken:
+			if !readsAsText(doc[off:], n) {
+				return true
+			}
+			if wasStyle {
+				check(z.Text())
+			}
+		}
+		off += n
+	}
+	return true
+}
+
+// readsAsText reports whether the first n bytes of doc, a text token, are
+// only text and complete comments when read as markup, and end where a token
+// ends.
+func readsAsText(doc string, n int) bool {
+	if !opensMarkup(doc[:n]) {
+		return true
+	}
+	z := html.NewTokenizer(strings.NewReader(doc))
+	for n > 0 {
+		switch z.Next() {
+		case html.TextToken, html.CommentToken:
+			n -= len(z.Raw())
+		default:
+			return false
+		}
+	}
+	return n == 0
+}
+
+// opensMarkup reports whether text has a "<" that starts more than text:
+// only an ASCII letter, "/", "!" or "?" after it can start another token
+// (HTML spec, tag open state). Ordinary text tokens never have one, so the
+// second reading costs nothing there.
+func opensMarkup(text string) bool {
+	for {
+		i := strings.IndexByte(text, '<')
+		if i < 0 || i+1 == len(text) {
+			return false
+		}
+		if c := text[i+1]; isASCIIAlpha(c) || c == '/' || c == '!' || c == '?' {
+			return true
+		}
+		text = text[i+1:]
+	}
+}
+
+// plainMarkup bounds what x/net/html's Tokenizer keeps in cssCouldFetch: no
+// tag has more than maxCheckedAttrs attributes, and every text token passes
+// the raw text rule under htmlScanner, which keeps nothing.
+func plainMarkup(doc string) bool {
+	for s := (htmlScanner{doc: doc}); ; {
+		k := s.next()
+		if s.attrs > maxCheckedAttrs {
+			return false
+		}
+		switch k {
+		case htmlEnd:
+			return true
+		case htmlStartTag:
+			if s.raw == "noscript" {
+				s.raw = ""
+			}
+		case htmlText:
+			in := htmlScanner{doc: doc, end: s.start}
+			for in.end < s.end {
+				if k := in.next(); k != htmlText && k != htmlComment {
+					return false
+				}
+			}
+			if in.end != s.end {
+				return false
+			}
+		}
+	}
 }

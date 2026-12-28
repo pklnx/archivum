@@ -517,13 +517,14 @@ const frameSandbox = "allow-same-origin allow-popups allow-popups-to-escape-sand
 // servedMailHTML makes every URL in the mail's CSS inert. With
 // ?images=1 no remote image is allowed for this response (img-src stays
 // data:) when the served bytes hold "<svg" or "<math" (foreignContent: in
-// SVG and MathML x/net/html and the browser can build different trees), or
-// when cssFetchSurvivors parses them and finds CSS that could still load
-// anything; the audit entry records images_refused: "svg", "math" or
-// "css". The mail itself is shown. The message's JSON tells the UI the
-// first case in advance (remoteImagesRefused). Only the served rendering
-// changes: the stored message, /raw, /parts/{n} and exports keep the
-// archived bytes.
+// SVG and MathML the server and the browser can read the same HTML
+// differently), or when cssCouldFetch refuses them (a tag has more than
+// maxCheckedAttrs attributes, text does not read the same as markup, or CSS
+// in a style attribute or <style> element could still load something); the
+// audit entry records images_refused: "svg", "math" or "css". The mail
+// itself is shown. The message's JSON tells the UI the first case in
+// advance (remoteImagesRefused). Only the served rendering changes: the
+// stored message, /raw, /parts/{n} and exports keep the archived bytes.
 func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	sha, ok := s.pathSHA(w, r)
 	if !ok {
@@ -565,7 +566,7 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	}
 	if refused != "" {
 		e.Detail("images_refused", refused)
-		s.log.Info("remote images refused: the mail has inline SVG or MathML, or its CSS could still load an image", "message", sha, "reason", refused)
+		s.log.Info("remote images refused", "message", sha, "reason", refused)
 	}
 	e.Detail("inline_images", inl.Inlined)
 	if inl.Omitted > 0 {
@@ -576,8 +577,7 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only data: images (the inlined parts); remote ones only on request,
-	// and never for a mail with inline SVG or MathML or whose CSS could
-	// still load an image.
+	// and only when remoteImagesRefusal allows them.
 	img := "data:"
 	if images && refused == "" {
 		img += " https: http:"
@@ -621,8 +621,9 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 // and start none, in any context, and that form no name neutralizeHTML
 // renames, so neutralizeHTML is still a fixpoint on its output
 // (FuzzServedMailHTML). Its insertions can change what the CSS means only
-// where its Tokenizer and the browser disagree on context (inside SVG
-// <style>); the parse check in handleMessageHTML covers that. Inlining
+// where its scanner and the browser disagree on context (raw text that holds
+// markup, or SVG and MathML); remoteImagesRefusal in handleMessageHTML
+// covers that. Inlining
 // replaces a cid: URL together with the bytes after it up to a quote, white
 // space, ")", "<" or ">", "=" and "/" included, so before the rename it
 // could turn an attribute value into attribute names. The preamble's tags

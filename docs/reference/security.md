@@ -1011,16 +1011,21 @@ IMAP connections. These layers stop them:
   (colours, gradients, `calc()`, transforms and the like), so the browser
   ignores that declaration or rule. A mail with inline SVG or MathML never
   loads remote images, also after **Load remote images**: there the
-  server's HTML parser and the browser can build different documents, so
-  the server cannot know which CSS the browser applies. The server finds
+  server and the browser can read the same HTML differently, so the
+  server cannot know which CSS the browser applies. The server finds
   such a mail by the bytes `<svg` or `<math` anywhere in its HTML, in any
   case, without parsing it, and the web UI says why the images stay off.
-  For any other mail, before it serves the message with **Load remote
-  images**, the server parses the HTML as a browser does. It reads the CSS
-  that applies there with a tokenizer that follows the CSS Syntax
-  specification, escapes included. If it still finds such a URL or an
+  A mail loads none either if the text of an element such as `<title>`,
+  `<style>` or `<script>` contains a tag or an unfinished comment, because
+  browsers do not always read it as text, or if a tag has more than 1,000
+  attributes. The web UI gives no reason for these. For any other mail,
+  before it serves the message with **Load remote images**, the server
+  checks the CSS in every `style` attribute and every `<style>` element,
+  also where the browser would not apply it. It reads this CSS with a
+  tokenizer that follows the CSS Syntax specification, escapes included.
+  If it still finds such a URL or an
   unlisted function, no remote image is loaded for that message either.
-  This holds as long as the server's HTML parser and CSS tokenizer read
+  This holds as long as the server's HTML and CSS tokenizers read
   such mail as the browser does. This needs nothing
   to run in the browser, so it holds in every engine. Only the HTML sent to
   the browser for display is changed: the stored message file, `…/raw`,
@@ -1031,8 +1036,9 @@ IMAP connections. These layers stop them:
   `theme-color` `<meta>` has no effect. Images a mail sets through CSS
   (backgrounds, list bullets, border images) stay empty, also after
   **Load remote images**, and an element with a CSS mask from another
-  address is not shown. A mail with inline SVG or MathML shows no remote
-  images at all. The colours and the rest of the mail's CSS apply,
+  address is not shown. A mail with inline SVG or MathML, or one refused
+  for its tags (above), shows no remote images at all. The colours and the
+  rest of the mail's CSS apply,
   except a declaration or rule that uses a CSS function the server does
   not know. External links work as before.
 - In Chromium the web UI also cancels clicks, middle clicks and drags of such
@@ -1103,9 +1109,9 @@ What remains:
   loaded. In Safari before 16.4, after **Load remote images**, an image in
   the mail can make such requests over HTTPS too. Nobody can read the
   answers; they leave audit entries in your name.
-- For a mail without inline SVG or MathML, whether its CSS can load an
-  image is decided by the server's HTML parser and CSS tokenizer, which
-  read such mail as Chromium does today, and by its list of CSS functions
+- For any mail not refused outright (above), whether its CSS can load an
+  image is decided by the server's HTML and CSS tokenizers, which read
+  such mail as Chromium does today, and by its list of CSS functions
   that load nothing. Inside SVG and MathML they are known to differ from
   Chromium, which is why such mail gets no remote images. If a browser
   later parses HTML or CSS outside SVG and MathML differently from the

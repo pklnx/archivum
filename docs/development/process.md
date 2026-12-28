@@ -436,8 +436,10 @@ release, titled `X.Y.Z` (no `v`), with a one-sentence goal as description.
   `main` again. A third exception, by maintainer decision: 1.16.1 (security
   fixes) came from the branch `release/1.16.x`, because `main` already held
   features for 1.17.0; its fixes reached `main` in one pull request right
-  after the release. Another release from that branch needs a new decision
-  and is possible only until 1.17.0 is released. Such a release needs the
+  after the release. A fourth, by maintainer decision: 1.16.2 (security
+  fixes) came from the same branch for the same reason. Another release from
+  that branch needs a new decision and is possible only until 1.17.0 is
+  released. Such a release needs the
   `version` input, because `scripts/next-version.sh` counts only pull
   requests merged into `main`, and the same `.github/workflows` on the
   branch as on `main`, because GitHub can refuse the workflow's token a

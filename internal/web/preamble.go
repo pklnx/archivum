@@ -1,10 +1,6 @@
 package web
 
-import (
-	"strings"
-
-	"golang.org/x/net/html"
-)
+import "strings"
 
 // htmlPreamble goes into every HTML mail, after its doctype (#206). Links
 // open in a new tab instead of inside the viewer frame. The style keeps
@@ -36,21 +32,17 @@ func preambleOffset(doc string) int {
 	if strings.HasPrefix(doc, utf8BOM) {
 		off = len(utf8BOM)
 	}
-	z := html.NewTokenizer(strings.NewReader(doc[off:]))
+	z := htmlScanner{doc: doc[off:]}
 	for {
-		tt := z.Next()
-		raw := z.Raw()
-		switch tt {
-		case html.CommentToken:
-			off += len(raw)
-		case html.TextToken:
-			if strings.Trim(string(raw), "\t\n\f\r ") != "" {
+		switch z.next() {
+		case htmlComment:
+		case htmlText:
+			if strings.Trim(z.doc[z.start:z.end], "\t\n\f\r ") != "" {
 				return 0
 			}
-			off += len(raw)
-		case html.DoctypeToken:
-			if len(raw) > 0 && raw[len(raw)-1] == '>' {
-				return off + len(raw)
+		case htmlDoctype:
+			if z.doc[z.end-1] == '>' {
+				return off + z.end
 			}
 			return 0
 		default:
