@@ -460,11 +460,12 @@ func TestReceiveAlongsideVerify(t *testing.T) {
 				defer timer.Stop()
 				for {
 					woken := sig.C()
+					done := completed.Load() >= target // before orphanRun: a finished run has stored its finding
 					if orphanRun.Load() >= target {
 						overlaps.Add(1)
 						break
 					}
-					if completed.Load() >= target {
+					if done {
 						t.Errorf("verify run %d finished without reporting an orphan", target)
 						break
 					}
