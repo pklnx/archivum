@@ -27,6 +27,7 @@ var readers = map[string]func(raw string){
 	"Parse":    func(raw string) { Parse(strings.NewReader(raw)) },
 	"Index":    func(raw string) { Index(strings.NewReader(raw)) },
 	"OpenPart": func(raw string) { _, _, _ = OpenPart(strings.NewReader(raw), 5, 1<<20) },
+	"CopyPart": func(raw string) { _, _ = CopyPart(io.Discard, strings.NewReader(raw), 5, 1<<20) },
 	"InlineParts": func(raw string) {
 		_, _ = InlineParts(strings.NewReader(raw), func(Part) bool { return true }, 1<<20)
 	},
@@ -70,6 +71,10 @@ func found(t *testing.T, name, raw string) *Message {
 	}
 	if p, data, err := OpenPart(strings.NewReader(raw), last, 100); err != nil || p.Filename != "a.pdf" || string(data) != "x" {
 		t.Errorf("%s: OpenPart: %+v %q %v", name, p, data, err)
+	}
+	var copied bytes.Buffer
+	if p, err := CopyPart(&copied, strings.NewReader(raw), last, 100); err != nil || p.Filename != "a.pdf" || copied.String() != "x" {
+		t.Errorf("%s: CopyPart: %+v %q %v", name, p, copied.String(), err)
 	}
 	in, err := InlineParts(strings.NewReader(raw), func(p Part) bool { return p.Filename == "a.pdf" }, 100)
 	if err != nil || string(in[last]) != "x" {

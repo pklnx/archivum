@@ -4,6 +4,7 @@ paths:
   - "internal/web/routes.go"
   - "internal/web/middleware.go"
   - "internal/web/handlers.go"
+  - "internal/web/contentturn.go"
   - "internal/web/htmlscan.go"
   - "internal/web/neutralize.go"
   - "internal/web/linkallow.go"

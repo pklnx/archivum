@@ -3645,3 +3645,14 @@ The server embeds the built UI and serves the JSON API. A middleware checks
 the `Host` header and, for state-changing requests, the `Origin` and the
 content type; see [Security](../reference/security.md). The UI keeps its state
 in the URL and talks only to the API.
+
+**Turns for mail answers.** The HTML view and the message JSON are built two
+at a time, one per user (`contentturn.go`). A request reserves memory, as an
+estimate, by the size of the stored mail and, for the message JSON, also by
+the number of its locations, and keeps the size of its answer until the client
+has read it or 5 minutes have passed. A new answer starts only if its
+reservation fits into 88 MiB per user and 248 MiB in all. Users take turns, so
+one user's many requests do not hold up another. A waiting request gets no
+error; it is answered later. Three or more users who leave large answers
+unread can delay everyone else, for up to 5 minutes at a time. Attachments are
+streamed and take no turn.

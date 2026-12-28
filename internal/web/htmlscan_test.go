@@ -979,6 +979,7 @@ func TestHTMLScannerEdges(t *testing.T) {
 		"<script><!----!><!x<script></script></script><p>",
 		"<script><!----!><1<script></script></script><p>",
 		"<script><!--<<script></script></script><p>",
+		"<script><!--<><script></script></script><p>",
 		"<script><!-- < <script></script></script><p>",
 		"<script><!--<!<script></script></script><p>",
 		"<script><!--<--></script><p>",

@@ -1819,6 +1819,10 @@ answer: up to 60 seconds for a turn and up to 30 seconds for the answer. With
 a shorter limit, devices get errors while others copy. In nginx that is
 `proxy_read_timeout`, whose default is 60 seconds.
 
+A message can take longer to open, 5 minutes or more, while several users load
+very large messages over stalled connections. If the proxy gives up first, it
+shows its own error; open the message again later.
+
 Measured with 1,000,000 synthetic messages (18 GB of files, 10 GB of
 database) and two devices of two users. PostgreSQL 18 and the web server
 shared 2 cores and 4 GB, less than

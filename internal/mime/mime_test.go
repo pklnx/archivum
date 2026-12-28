@@ -3,6 +3,7 @@ package mime
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -127,6 +128,33 @@ func TestPartsAndOpenPart(t *testing.T) {
 	}
 	if _, _, err := OpenPart(strings.NewReader(mixed), 2, 4); err == nil {
 		t.Error("expected size limit error")
+	}
+
+	var streamed bytes.Buffer
+	cp, err := CopyPart(&streamed, strings.NewReader(mixed), 2, 1<<20)
+	if err != nil || cp != p || !bytes.Equal(streamed.Bytes(), data) {
+		t.Errorf("CopyPart = %+v %q %v", cp, streamed.Bytes(), err)
+	}
+	if _, err := CopyPart(io.Discard, strings.NewReader(mixed), 7, 1<<20); !errors.Is(err, ErrNoPart) {
+		t.Errorf("CopyPart missing part: err = %v", err)
+	}
+	if _, err := CopyPart(io.Discard, strings.NewReader(mixed), 2, 4); err == nil {
+		t.Error("CopyPart expected size limit error")
+	}
+	corrupt := strings.Replace(mixed, "JVBERi0xLjQK", "!!!*corrupt", 1)
+	if _, err := CopyPart(io.Discard, strings.NewReader(corrupt), 2, 1<<20); err == nil {
+		t.Error("CopyPart expected decode error on corrupt base64")
+	}
+	bigLine := strings.Repeat("QUJD", 19) + "\r\n" // 57 decoded bytes per 78-byte line
+	bigRaw := "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		strings.Repeat(bigLine, (16<<20)/57+1)
+	if alloc := allocated(func() {
+		got, err := CopyPart(io.Discard, strings.NewReader(bigRaw), 0, 32<<20)
+		if err != nil || got.Size < 16<<20 {
+			t.Fatalf("CopyPart 16 MiB: %+v %v", got, err)
+		}
+	}); alloc >= 2 {
+		t.Errorf("CopyPart allocated %d MiB for a 16 MiB part", alloc)
 	}
 }
 

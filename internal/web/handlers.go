@@ -1,6 +1,9 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +18,7 @@ import (
 	"github.com/pklnx/archivum/internal/store"
 )
 
-// maxPartSize limits attachment downloads held in memory.
+// maxPartSize limits the decoded size of streamed attachment downloads.
 const maxPartSize = 64 << 20
 
 type statusAccount struct {
@@ -365,21 +368,46 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	d, err := s.store.GetMessageDetail(r.Context(), sc, sha)
+	a, err := s.store.GetMessageAccess(r.Context(), sc, sha)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	open := s.messageEntry(r, "message.open", sha)
-	viaLocations(open, sc, d.Locations)
-	if !s.audit(w, r, open) {
-		return
-	}
-	m, err := s.parseStored(d.Store, sha)
-	if err != nil {
-		s.fail(w, r, http.StatusInternalServerError, "cannot read message", err)
-		return
-	}
+	admin := currentSession(r) != nil && currentSession(r).IsAdmin
+	s.contentTurn(w, r, contentJSONNeed(a.Size, a.Locations), func() (int64, func()) {
+		sc, err := s.scopeOf(r)
+		if err != nil {
+			return 0, func() { s.failStore(w, r, err) }
+		}
+		d, err := s.store.GetMessageDetail(r.Context(), sc, sha)
+		if err != nil {
+			return 0, func() { s.failStore(w, r, err) }
+		}
+		m, err := s.parseStored(d.Store, sha)
+		if err != nil {
+			return 0, func() { s.fail(w, r, http.StatusInternalServerError, "cannot read message", err) }
+		}
+		open := s.messageEntry(r, "message.open", sha)
+		viaLocations(open, sc, d.Locations)
+		out := toMessageJSON(d, m, sc.Viewer, admin)
+		d = nil
+		body, err := encodeMessageJSON(&out)
+		if err != nil {
+			return 0, func() {
+				s.log.Error("encode response", "err", err)
+				s.writeRawJSON(w, http.StatusInternalServerError, []byte("{\"error\":\"internal error\"}\n"))
+			}
+		}
+		return int64(cap(body)), func() {
+			if !s.audit(w, r, open) {
+				return
+			}
+			s.writeRawJSON(w, http.StatusOK, body)
+		}
+	})
+}
+
+func toMessageJSON(d *store.MessageDetail, m *mime.Message, viewer int64, admin bool) messageJSON {
 	out := messageJSON{
 		summaryJSON: toSummary(d.MessageSummary),
 		MessageID:   d.MessageID, InReplyTo: d.InReplyTo, To: m.To, Cc: m.Cc, DateRaw: m.Date,
@@ -387,7 +415,6 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		Parts: make([]partJSON, 0, len(m.Parts)), Locations: make([]locationJSON, 0, len(d.Locations)),
 		RetainUntil: d.RetainUntil,
 	}
-	admin := currentSession(r) != nil && currentSession(r).IsAdmin
 	if admin {
 		held := false
 		out.OnHold = &held
@@ -417,7 +444,7 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		if i := l.Import; i != nil {
 			lj.Import = &locationImportJSON{ID: i.ID, Label: i.Label}
 		}
-		own := l.OwnerID == sc.Viewer
+		own := l.OwnerID == viewer
 		if !own {
 			owner := l.Owner
 			lj.Owner = &owner
@@ -438,7 +465,118 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Locations = append(out.Locations, lj)
 	}
-	s.writeJSON(w, http.StatusOK, out)
+	return out
+}
+
+// encodeMessageJSON encodes out with the options of encodeJSON and a trailing
+// newline into one buffer sized in advance.
+func encodeMessageJSON(out *messageJSON) ([]byte, error) {
+	buf := bytes.NewBuffer(make([]byte, 0, messageJSONCap(out)))
+	if err := jsonv2.MarshalWrite(buf, out, json.DefaultOptionsV1(), apiTimes); err != nil {
+		return nil, err
+	}
+	buf.WriteByte('\n')
+	return buf.Bytes(), nil
+}
+
+func messageJSONCap(m *messageJSON) int {
+	n := 1024
+	longest := 0
+	add := func(s string) {
+		n += jsonStringLen(s)
+		longest = max(longest, len(s))
+	}
+	add(m.ID)
+	add(m.Subject)
+	add(m.From)
+	add(m.Snippet)
+	add(m.Thread)
+	add(m.MessageID)
+	add(m.InReplyTo)
+	add(m.To)
+	add(m.Cc)
+	add(m.DateRaw)
+	add(m.Text)
+	if m.MatchedAttachment != nil {
+		n += 64
+		add(m.MatchedAttachment.Filename)
+	}
+	for i := range m.Parts {
+		p := &m.Parts[i]
+		n += 160
+		add(p.ContentType)
+		add(p.Filename)
+		add(p.ContentID)
+	}
+	for i := range m.Locations {
+		l := &m.Locations[i]
+		n += 384
+		add(l.Account)
+		add(l.Folder)
+		if l.Owner != nil {
+			add(*l.Owner)
+		}
+		for _, fl := range l.Flags {
+			n++
+			add(fl)
+		}
+		if l.Fill != nil {
+			n += 64
+			add(l.Fill.Username)
+			add(l.Fill.Host)
+		}
+		if l.Import != nil {
+			n += 48
+			add(l.Import.Label)
+		}
+		if e := l.Envelope; e != nil {
+			n += 128
+			add(e.MailFrom)
+			add(e.ClientIP)
+			add(e.HELO)
+			for _, rcpt := range e.RcptTo {
+				n++
+				add(rcpt)
+			}
+		}
+	}
+	// A quarter larger (and at least longest) gives jsontext's lookahead room
+	// in bytes.Buffer without reallocating.
+	return n + max(n/4, longest)
+}
+
+// jsonStringLen bounds the bytes json.Marshal (DefaultOptionsV1) writes for s,
+// surrounding quotes included.
+func jsonStringLen(s string) int {
+	n := 2
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '<' || c == '>' || c == '&' {
+			switch c {
+			case '\b', '\f', '\n', '\r', '\t':
+				n += 2
+			default:
+				n += 6
+			}
+			continue
+		}
+		if c == '"' || c == '\\' {
+			n += 2
+			continue
+		}
+		if c < 0x80 {
+			n++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && width == 1 || r == '\u2028' || r == '\u2029' {
+			n += 6
+		} else {
+			n += width
+		}
+		i += width - 1
+	}
+	return n
 }
 
 type conversationEntryJSON struct {
@@ -540,65 +678,79 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	d, err := s.store.GetMessageDetail(r.Context(), sc, sha)
+	a, err := s.store.GetMessageAccess(r.Context(), sc, sha)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	m, err := s.parseStored(d.Store, sha)
-	if err != nil {
-		s.fail(w, r, http.StatusInternalServerError, "cannot read message", err)
-		return
-	}
-	if m.HTML == "" {
-		s.fail(w, r, http.StatusNotFound, "message has no HTML body", nil)
-		return
-	}
-	body, inl, err := servedMailHTML(m.HTML, m.Parts, func() (io.ReadCloser, error) { return s.blobs.OpenMessageIn(d.Store, sha) }, s.mailHosts(r))
-	if err != nil {
-		s.log.Warn("inline images not read; shown as empty images", "message", sha, "err", err)
-	}
 	images := r.URL.Query().Get("images") == "1"
-	// The checks read exactly the bytes served below, and they run before
-	// the audit entry, so the entry records a refusal.
-	refused := ""
-	if images {
-		refused = remoteImagesRefusal(body)
-	}
-	e := s.messageEntry(r, "message.html", sha)
-	viaLocations(e, sc, d.Locations)
-	if images {
-		e.Detail("images", true)
-	}
-	if refused != "" {
-		e.Detail("images_refused", refused)
-		s.log.Info("remote images refused", "message", sha, "reason", refused)
-	}
-	e.Detail("inline_images", inl.Inlined)
-	if inl.Omitted > 0 {
-		e.Detail("inline_omitted", inl.Omitted)
-	}
-	if !s.audit(w, r, e) {
-		return
-	}
+	s.contentTurn(w, r, contentHTMLNeed(a.Size), func() (int64, func()) {
+		sc, err := s.scopeOf(r)
+		if err != nil {
+			return 0, func() { s.failStore(w, r, err) }
+		}
+		a, err := s.store.GetMessageAccess(r.Context(), sc, sha)
+		if err != nil {
+			return 0, func() { s.failStore(w, r, err) }
+		}
+		e := s.messageEntry(r, "message.html", sha)
+		viaAccountIDs(e, sc, a.AccountIDs)
+		storeID := a.Store
+		a.AccountIDs = nil
+		m, err := s.parseStored(storeID, sha)
+		if err != nil {
+			return 0, func() { s.fail(w, r, http.StatusInternalServerError, "cannot read message", err) }
+		}
+		if m.HTML == "" {
+			return 0, func() { s.fail(w, r, http.StatusNotFound, "message has no HTML body", nil) }
+		}
+		body, inl, err := servedMailHTML(m.HTML, m.Parts, func() (io.ReadCloser, error) { return s.blobs.OpenMessageIn(storeID, sha) }, s.mailHosts(r))
+		if err != nil {
+			s.log.Warn("inline images not read; shown as empty images", "message", sha, "err", err)
+		}
+		inlined, omitted := inl.Inlined, inl.Omitted
+		inl.HTML = ""
+		// The checks read exactly the bytes served below, and they run before
+		// the audit entry, so the entry records a refusal.
+		refused := ""
+		if images {
+			refused = remoteImagesRefusal(body)
+		}
+		return int64(len(body)), func() {
+			if images {
+				e.Detail("images", true)
+			}
+			if refused != "" {
+				e.Detail("images_refused", refused)
+				s.log.Info("remote images refused", "message", sha, "reason", refused)
+			}
+			e.Detail("inline_images", inlined)
+			if omitted > 0 {
+				e.Detail("inline_omitted", omitted)
+			}
+			if !s.audit(w, r, e) {
+				return
+			}
 
-	// Only data: images (the inlined parts); remote ones only on request,
-	// and only when remoteImagesRefusal allows them.
-	img := "data:"
-	if images && refused == "" {
-		img += " https: http:"
-	}
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	h.Set("Cross-Origin-Resource-Policy", "same-origin")
-	// The sandbox here, not only the iframe's attribute: the browser applies
-	// both, and it also holds when the URL is opened on its own.
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src "+img+
-		"; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"+
-		"; sandbox "+frameSandbox)
-	h.Set("X-Frame-Options", "SAMEORIGIN")
-	_, _ = io.WriteString(w, body)
+			// Only data: images (the inlined parts); remote ones only on request,
+			// and only when remoteImagesRefusal allows them.
+			img := "data:"
+			if images && refused == "" {
+				img += " https: http:"
+			}
+			h := w.Header()
+			h.Set("Content-Type", "text/html; charset=utf-8")
+			h.Set("Cache-Control", "no-store")
+			h.Set("Cross-Origin-Resource-Policy", "same-origin")
+			// The sandbox here, not only the iframe's attribute: the browser applies
+			// both, and it also holds when the URL is opened on its own.
+			h.Set("Content-Security-Policy", "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src "+img+
+				"; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"+
+				"; sandbox "+frameSandbox)
+			h.Set("X-Frame-Options", "SAMEORIGIN")
+			_, _ = io.WriteString(w, body)
+		}
+	})
 }
 
 // servedMailHTML builds the bytes handleMessageHTML serves for a mail's HTML
@@ -651,19 +803,20 @@ func (s *Server) handleMessageRaw(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	d, err := s.store.GetMessageDetail(r.Context(), sc, sha)
+	a, err := s.store.GetMessageAccess(r.Context(), sc, sha)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	f, err := s.blobs.OpenMessageIn(d.Store, sha)
+	f, err := s.blobs.OpenMessageIn(a.Store, sha)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, "cannot read message", err)
 		return
 	}
 	defer func() { _ = f.Close() }()
 	raw := s.messageEntry(r, "message.raw", sha)
-	viaLocations(raw, sc, d.Locations)
+	viaAccountIDs(raw, sc, a.AccountIDs)
+	a.AccountIDs = nil
 	if !s.audit(w, r, raw) {
 		return
 	}
@@ -697,18 +850,18 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	d, err := s.store.GetMessageDetail(r.Context(), sc, sha)
+	a, err := s.store.GetMessageAccess(r.Context(), sc, sha)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	f, err := s.blobs.OpenMessageIn(d.Store, sha)
+	f, err := s.blobs.OpenMessageIn(a.Store, sha)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, "cannot read message", err)
 		return
 	}
 	defer func() { _ = f.Close() }()
-	p, data, err := mime.OpenPart(f, n, maxPartSize)
+	p, err := mime.CopyPart(io.Discard, f, n, maxPartSize)
 	if errors.Is(err, mime.ErrNoPart) {
 		s.fail(w, r, http.StatusNotFound, "no such part", nil)
 		return
@@ -717,8 +870,13 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, "cannot read part", err)
 		return
 	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, "cannot read part", err)
+		return
+	}
 	e := s.messageEntry(r, "message.part", sha)
-	viaLocations(e, sc, d.Locations)
+	viaAccountIDs(e, sc, a.AccountIDs)
+	a.AccountIDs = nil
 	e.Detail("index", p.Index)
 	e.Detail("content_type", p.ContentType)
 	e.Detail("inline", p.Inline)
@@ -733,7 +891,7 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
-	h.Set("Content-Length", strconv.Itoa(len(data)))
+	h.Set("Content-Length", strconv.FormatInt(p.Size, 10))
 	if inlineTypes[p.ContentType] {
 		h.Set("Content-Type", p.ContentType)
 		h.Set("Content-Disposition", disposition("inline", name))
@@ -741,9 +899,62 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 		h.Set("Content-Type", "application/octet-stream")
 		h.Set("Content-Disposition", disposition("attachment", name))
 	}
+	if s.beforePartStream != nil {
+		s.beforePartStream()
+	}
 	// Safe: active types are served as octet-stream attachments (see
 	// inlineTypes) and the CSP sandboxes the response.
-	_, _ = w.Write(data) //nolint:gosec // see comment above
+	sw := partStreamWriter{w: w, left: p.Size}
+	p2, err := mime.CopyPart(&sw, f, n, p.Size)
+	if err != nil || p2.Size != p.Size || sw.left != 0 {
+		if sw.writeErr == nil {
+			s.log.Error("stream message part", "message", sha, "part", n, "err", err)
+		}
+		panic(http.ErrAbortHandler)
+	}
+	if sw.hasLast {
+		if _, err := w.Write(sw.last[:]); err != nil { //nolint:gosec // see comment above
+			panic(http.ErrAbortHandler)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// partStreamWriter streams a part of known size to w, holding the last byte
+// back until CopyPart finishes without error so a failed or changed second
+// pass never completes Content-Length.
+type partStreamWriter struct {
+	w        io.Writer
+	left     int64
+	last     [1]byte
+	hasLast  bool
+	writeErr error
+}
+
+func (s *partStreamWriter) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if int64(len(b)) > s.left {
+		return 0, errors.New("part grew in second pass")
+	}
+	s.left -= int64(len(b))
+	if s.hasLast {
+		if _, err := s.w.Write(s.last[:]); err != nil {
+			s.writeErr = err
+			return 0, err
+		}
+	}
+	s.last[0] = b[len(b)-1]
+	s.hasLast = true
+	if len(b) > 1 {
+		if n, err := s.w.Write(b[:len(b)-1]); err != nil {
+			s.writeErr = err
+			return n, err
+		}
+	}
+	return len(b), nil
 }
 
 // parseStored parses the file of the copy in a message store: the copy
@@ -778,20 +989,21 @@ func (s *Server) messageEntry(r *http.Request, action, sha string) *store.AuditE
 // accounts, and nothing without an active grant (store.AuditorScope). On
 // an error it answers and returns false.
 func (s *Server) requestScope(w http.ResponseWriter, r *http.Request) (store.Scope, bool) {
-	var sc store.Scope
-	var err error
-	if sess := currentSession(r); sess != nil && sess.IsAuditor {
-		var grant int64 // 0 is no grant: an empty scope
-		if sess.GrantID != nil {
-			grant = *sess.GrantID
-		}
-		sc, err = s.store.AuditorScope(r.Context(), sess.UserID, grant)
-	} else {
-		sc, err = s.store.ViewerScope(r.Context(), userID(r))
-	}
+	sc, err := s.scopeOf(r)
 	if err != nil {
 		s.failStore(w, r, err)
 		return store.Scope{}, false
 	}
 	return sc, true
+}
+
+func (s *Server) scopeOf(r *http.Request) (store.Scope, error) {
+	if sess := currentSession(r); sess != nil && sess.IsAuditor {
+		var grant int64 // 0 is no grant: an empty scope
+		if sess.GrantID != nil {
+			grant = *sess.GrantID
+		}
+		return s.store.AuditorScope(r.Context(), sess.UserID, grant)
+	}
+	return s.store.ViewerScope(r.Context(), userID(r))
 }

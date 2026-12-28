@@ -330,12 +330,15 @@ func scannerTokenKind(tt html.TokenType) htmlTokenKind {
 }
 
 func tokenizerCouldFetch(doc string) bool {
+	return tokenizerCouldFetchWith(doc, &htmlScanner{doc: doc})
+}
+
+func tokenizerCouldFetchWith(doc string, s *htmlScanner) bool {
 	found := false
 	check := func(css []byte) {
 		scanCSS(string(css), false, false, func(cssReport) bool { found = true; return false })
 	}
 	z := html.NewTokenizer(strings.NewReader(doc))
-	s := htmlScanner{doc: doc}
 	style := false
 	for off := 0; !found; {
 		tt := z.Next()
