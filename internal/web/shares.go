@@ -152,10 +152,10 @@ func setVia(e *store.AuditEntry, via []store.ViaAccount) {
 }
 
 // viaLocations records the shared accounts among a message's locations
-// (message.open, html, raw, part): the owner sees every read of a message
-// that is in their shared account, also when the reader has it too. An
-// account the viewer reads through access by address (#128) counts like a
-// shared one, marked address.
+// (message.open): the owner sees every read of a message that is in their
+// shared account, also when the reader has it too. An account the viewer
+// reads through access by address (#128) counts like a shared one, marked
+// address.
 func viaLocations(e *store.AuditEntry, sc store.Scope, locs []store.MessageLocation) {
 	var via []store.ViaAccount
 	for _, l := range locs {
@@ -164,6 +164,21 @@ func viaLocations(e *store.AuditEntry, sc store.Scope, locs []store.MessageLocat
 		}
 		a, _ := sc.Account(l.AccountID)
 		via = append(via, store.ViaAccount{ID: l.AccountID, Owner: l.OwnerID, Key: l.Owner + "/" + l.Account, Address: a.ByAddress()})
+	}
+	setVia(e, via)
+}
+
+// viaAccountIDs is viaLocations from the account IDs of GetMessageAccess
+// (message.html, raw, part), so the HTML view and downloads need not load
+// all locations.
+func viaAccountIDs(e *store.AuditEntry, sc store.Scope, accountIDs []int64) {
+	var via []store.ViaAccount
+	for _, id := range accountIDs {
+		a, ok := sc.Account(id)
+		if !ok || a.OwnerID == sc.Viewer || slices.ContainsFunc(via, func(v store.ViaAccount) bool { return v.ID == id }) {
+			continue
+		}
+		via = append(via, store.ViaAccount{ID: a.ID, Owner: a.OwnerID, Key: a.Key(), Address: a.ByAddress()})
 	}
 	setVia(e, via)
 }

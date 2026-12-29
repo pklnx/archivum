@@ -114,45 +114,59 @@ func Parse(r io.Reader) *Message {
 	return m
 }
 
-// ErrNoPart is returned by OpenPart for an index that does not exist.
+// ErrNoPart is returned by OpenPart and CopyPart for an index that does not exist.
 var ErrNoPart = errors.New("no such part")
 
 // OpenPart returns the decoded content of the leaf part with the given index.
 // The caller must not read more than it needs; the returned bytes are the
 // whole part.
 func OpenPart(r io.Reader, index int, maxSize int64) (Part, []byte, error) {
+	var buf bytes.Buffer
+	p, err := CopyPart(&buf, r, index, maxSize)
+	if err != nil {
+		return Part{}, nil, err
+	}
+	b := buf.Bytes()
+	if b == nil {
+		b = []byte{}
+	}
+	return p, b, nil
+}
+
+// CopyPart writes the decoded content of the leaf part with the given index
+// to dst, up to maxSize bytes, and returns the part with its decoded Size.
+func CopyPart(dst io.Writer, r io.Reader, index int, maxSize int64) (Part, error) {
 	w, err := open(r)
 	if err != nil {
-		return Part{}, nil, ErrNoPart
+		return Part{}, ErrNoPart
 	}
 	var (
 		found Part
-		data  []byte
 		ok    bool
 	)
 	stop := errors.New("stop")
 	err = w.walk(func(part *message.Entity, i int) error {
 		if i == index {
 			found = describe(part, i)
-			b, err := io.ReadAll(io.LimitReader(part.Body, maxSize+1))
+			n, err := io.Copy(dst, io.LimitReader(part.Body, maxSize+1))
 			if err != nil {
 				return err
 			}
-			if int64(len(b)) > maxSize {
+			if n > maxSize {
 				return errors.New("part too large")
 			}
-			found.Size, data, ok = int64(len(b)), b, true
+			found.Size, ok = n, true
 			return stop
 		}
 		return nil
 	})
 	if ok {
-		return found, data, nil
+		return found, nil
 	}
 	if err != nil && !errors.Is(err, stop) && !errors.Is(err, errLimit) {
-		return Part{}, nil, err
+		return Part{}, err
 	}
-	return Part{}, nil, ErrNoPart
+	return Part{}, ErrNoPart
 }
 
 // InlineParts returns the decoded bodies of the leaf parts that want

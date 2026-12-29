@@ -12,33 +12,44 @@ import (
 )
 
 const getMessageSummary = `-- name: GetMessageSummary :one
+WITH matching AS MATERIALIZED (
+    SELECT m.sha256, m.store_id, m.size, m.message_id, m.subject, m.from_addr, m.sent_at, m.sort_at, m.stored_path,
+           m.in_reply_to, m.thread_id, COALESCE(m.thread_id, m.thread_tag, m.sha256)::text AS thread_key,
+           -- A sealed row (#22): its content is in sealed_meta, opened in Go.
+           m.crypt_version, m.sealed_meta, c.locations, c.account_ids
+    FROM (
+        SELECT a.sha, a.store_id, sum(a.locations)::bigint AS locations, array_agg(a.account_id)::bigint[] AS account_ids
+        FROM (
+            SELECT s.sha, l.store_id, f.account_id, count(*)::bigint AS locations
+            FROM unnest(ARRAY[$1::bpchar]) AS s (sha)
+            CROSS JOIN LATERAL (
+                SELECT pf.id FROM folders pf
+                WHERE pf.account_id = ANY ($2::bigint[])
+                  AND (pf.account_id = ANY ($3::bigint[]) OR pf.id = ANY ($4::bigint[]) OR pf.account_id = ANY ($5::bigint[]))
+                OFFSET 0) p
+            CROSS JOIN LATERAL (
+                SELECT pl.id, pl.folder_id, pl.store_id FROM message_locations pl
+                WHERE pl.folder_id = p.id AND pl.message_sha256 >= s.sha AND pl.message_sha256 <= s.sha
+                OFFSET 0) l
+            JOIN folders f ON f.id = l.folder_id
+            WHERE f.account_id = ANY ($2::bigint[])
+              AND (f.account_id = ANY ($3::bigint[]) OR scope_folder_granted(f.account_id, f.id, $6::bigint[], $4::bigint[]) OR f.account_id = ANY ($5::bigint[]) AND scope_address_granted(l.id, f.account_id, $5::bigint[], $7::text[], $8::timestamptz[], $9::timestamptz[]))
+            GROUP BY s.sha, l.store_id, f.account_id
+            OFFSET 0) a
+        GROUP BY a.sha, a.store_id
+        OFFSET 0) c
+    CROSS JOIN LATERAL (
+        SELECT mm.sha256, mm.store_id, mm.size, mm.message_id, mm.subject, mm.from_addr, mm.sent_at, mm.sort_at, mm.stored_path,
+               mm.in_reply_to, mm.thread_id, mm.thread_tag, mm.crypt_version, mm.sealed_meta
+        FROM messages mm WHERE mm.sha256 = c.sha AND mm.store_id = c.store_id
+        LIMIT 1) m
+    WHERE ($10::timestamptz IS NULL OR m.sort_at >= $10::timestamptz)
+      AND ($11::timestamptz IS NULL OR m.sort_at < $11::timestamptz))
 SELECT m.sha256, m.store_id, m.size, m.message_id, m.subject, m.from_addr, m.sent_at, m.sort_at, m.stored_path,
-       m.in_reply_to, m.thread_id, COALESCE(m.thread_id, m.thread_tag, m.sha256)::text AS thread_key,
-       -- A sealed row (#22): its content is in sealed_meta, opened in Go.
-       m.crypt_version, m.sealed_meta
-FROM (
-    SELECT DISTINCT s.sha, l.store_id
-    FROM unnest(ARRAY[$1::bpchar]) AS s (sha)
-    CROSS JOIN LATERAL (
-        SELECT pf.id FROM folders pf
-        WHERE pf.account_id = ANY ($2::bigint[])
-          AND (pf.account_id = ANY ($3::bigint[]) OR pf.id = ANY ($4::bigint[]) OR pf.account_id = ANY ($5::bigint[]))
-        OFFSET 0) p
-    CROSS JOIN LATERAL (
-        SELECT pl.id, pl.folder_id, pl.store_id FROM message_locations pl
-        WHERE pl.folder_id = p.id AND pl.message_sha256 >= s.sha AND pl.message_sha256 <= s.sha
-        OFFSET 0) l
-    JOIN folders f ON f.id = l.folder_id
-    WHERE f.account_id = ANY ($2::bigint[])
-      AND (f.account_id = ANY ($3::bigint[]) OR scope_folder_granted(f.account_id, f.id, $6::bigint[], $4::bigint[]) OR f.account_id = ANY ($5::bigint[]) AND scope_address_granted(l.id, f.account_id, $5::bigint[], $7::text[], $8::timestamptz[], $9::timestamptz[]))
-    OFFSET 0) c
-CROSS JOIN LATERAL (
-    SELECT mm.sha256, mm.store_id, mm.size, mm.message_id, mm.subject, mm.from_addr, mm.sent_at, mm.sort_at, mm.stored_path,
-           mm.in_reply_to, mm.thread_id, mm.thread_tag, mm.crypt_version, mm.sealed_meta
-    FROM messages mm WHERE mm.sha256 = c.sha AND mm.store_id = c.store_id
-    LIMIT 1) m
-WHERE ($10::timestamptz IS NULL OR m.sort_at >= $10::timestamptz)
-  AND ($11::timestamptz IS NULL OR m.sort_at < $11::timestamptz)
+       m.in_reply_to, m.thread_id, m.thread_key, m.crypt_version, m.sealed_meta,
+       (SELECT coalesce(sum(x.locations), 0) FROM matching x)::bigint AS locations,
+       array(SELECT u.id FROM matching x, unnest(x.account_ids) AS u (id) GROUP BY u.id)::bigint[] AS account_ids
+FROM matching m
 ORDER BY m.store_id
 LIMIT 1
 `
@@ -72,6 +83,8 @@ type GetMessageSummaryRow struct {
 	ThreadKey    string
 	CryptVersion int16
 	SealedMeta   []byte
+	Locations    int64
+	AccountIds   []int64
 }
 
 // Only if the message was found in one of the scope's accounts, in a
@@ -117,6 +130,8 @@ func (q *Queries) GetMessageSummary(ctx context.Context, arg GetMessageSummaryPa
 		&i.ThreadKey,
 		&i.CryptVersion,
 		&i.SealedMeta,
+		&i.Locations,
+		&i.AccountIds,
 	)
 	return i, err
 }

@@ -425,6 +425,48 @@ func (s *Store) threadEmpty(ctx context.Context, sc Scope, p db.SearchMessagesPa
 	return empty, err
 }
 
+// MessageAccess is what checking access to a message before a turn or a
+// download needs: the copy's store and size, the number of visible
+// locations in the scope, and the scope's accounts among them.
+type MessageAccess struct {
+	Store      int64
+	Size       int64
+	Locations  int
+	AccountIDs []int64
+}
+
+// GetMessageAccess checks that the scope sees the message, opens a sealed
+// row's metadata so missing content keys fail as in GetMessageDetail, and
+// returns the copy's store and size, the number of visible locations and
+// their account IDs without loading the locations.
+func (s *Store) GetMessageAccess(ctx context.Context, sc Scope, sha256 string) (MessageAccess, error) {
+	ap, err := s.addressParams(sc)
+	if err != nil {
+		return MessageAccess{}, err
+	}
+	var r db.GetMessageSummaryRow
+	err = s.hashLookup(ctx, func(q *db.Queries) error {
+		var err error
+		r, err = q.GetMessageSummary(ctx, summaryParams(sc, ap, sha256))
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return MessageAccess{}, ErrNotFound
+	}
+	if err != nil {
+		return MessageAccess{}, err
+	}
+	if _, err := s.rowContent(r.CryptVersion, r.StoreID, r.Sha256, r.SealedMeta); err != nil {
+		return MessageAccess{}, err
+	}
+	return MessageAccess{
+		Store:      r.StoreID,
+		Size:       r.Size,
+		Locations:  int(r.Locations),
+		AccountIDs: r.AccountIds,
+	}, nil
+}
+
 // GetMessageDetail returns metadata and the locations of one message in
 // the scope's accounts. Messages found in none of them, or outside the
 // scope's folders or period, are ErrNotFound.
@@ -460,6 +502,7 @@ func (s *Store) GetMessageDetail(ctx context.Context, sc Scope, sha256 string) (
 			SentAt: r.SentAt, SortAt: derefTime(r.SortAt),
 		},
 		Store: r.StoreID, MessageID: deref(r.MessageID), StoredPath: r.StoredPath, InReplyTo: deref(r.InReplyTo), Thread: r.ThreadKey,
+		Locations: make([]MessageLocation, 0, len(locs)),
 	}
 	// A sealed row (#22): its fields from sealed_meta. Thread stays the
 	// row's thread key, for a sealed row its thread tag, which the thread

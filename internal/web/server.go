@@ -79,6 +79,8 @@ type Server struct {
 	deviceOfflineDays int
 	// offlineQueue gives out the turns of the bulk fetches (offlineTurn).
 	offlineQueue *offlineQueue
+	// contentQueue gives out the turns of mail answers (contentTurn).
+	contentQueue *contentQueue
 	healthCache  syncHealthCache
 	// jobsHealthCache holds the answer of /healthz/jobs.
 	jobsHealthCache jobsHealthCache
@@ -128,6 +130,12 @@ type Server struct {
 	// shareOnlyFails, for tests, makes the share-only lookup of shared
 	// reads fail with its error when it returns one.
 	shareOnlyFails func() error
+	// beforeContentBuild, for tests, runs once a mail answer got its turn,
+	// before it is built.
+	beforeContentBuild func()
+	// beforePartStream, for tests, runs between the first and second pass of
+	// an attachment download.
+	beforePartStream func()
 	// smtpListen is ARCHIVUM_SMTP_LISTEN; empty when the SMTP server
 	// is off.
 	smtpListen string
@@ -273,6 +281,7 @@ func New(st *store.Store, blobs *blobstore.Store, log *slog.Logger, opts Options
 		annotationDay:     auth.NewRate(annotationDayLimit, annotationDayWindow).WithClock(now),
 		checks:            newLoginChecks(),
 		offlineQueue:      newOfflineQueue(),
+		contentQueue:      newContentQueue(),
 		alertAfter:        alertAfter, deviceOfflineDays: offlineDays, trustedProxies: opts.TrustedProxies, smtpListen: opts.SMTPListen, smtpAuth: opts.SMTPAuth,
 		smtpHostname: opts.SMTPHostname, smtpMicrosoft: opts.SMTPMicrosoft,
 		plainHTTPWarned: plainHTTPWarnings(hosts),
@@ -309,6 +318,9 @@ func (s *Server) Handler() http.Handler {
 	return s.protect(s.authenticate(mux, rules))
 }
 
+// writeTimeout is how long sending an HTTP answer may take.
+const writeTimeout = 5 * time.Minute
+
 // newHTTPServer is the HTTP server for handler. A request has 10 seconds
 // for its headers (at most 64 KiB) and 30 for its body.
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
@@ -317,7 +329,7 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      5 * time.Minute, // large .eml and attachment downloads
+		WriteTimeout:      writeTimeout, // large .eml and attachment downloads
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
@@ -371,12 +383,16 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 		s.log.Error("encode response", "err", err)
 		status, body = http.StatusInternalServerError, json.RawMessage(`{"error":"internal error"}`)
 	}
+	s.writeRawJSON(w, status, append(body, '\n'))
+}
+
+func (s *Server) writeRawJSON(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.WriteHeader(status)
 	// JSON sent as application/json, with <, > and & escaped as by json.Marshal.
-	if _, err := w.Write(append(body, '\n')); err != nil { //nolint:gosec // see comment above
+	if _, err := w.Write(body); err != nil { //nolint:gosec // see comment above
 		s.log.Debug("write response", "err", err)
 	}
 }

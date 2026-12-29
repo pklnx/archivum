@@ -863,3 +863,31 @@ func TestRemoteImagesSupersetRandom(t *testing.T) {
 		checkRemoteImagesSuperset(t, b.String())
 	}
 }
+
+// TestTokenizerLockstep checks the three side-by-side agreement guards in
+// tokenizerCouldFetch: token end, token kind and trailing bytes at EOF.
+func TestTokenizerLockstep(t *testing.T) {
+	// Same token kinds (start tag, text, end tag, start tag), different ends
+	// for the first two: x/net/html takes <p style> for part of title="...",
+	// while the standard and htmlScanner see an element.
+	endsDoc := `<script><!----!><?<script></script><a title="</script><p style="mask-image:url(https://sender.example/m.png)" x="">`
+	if !tokenizerCouldFetch(endsDoc) {
+		t.Error("tokenizerCouldFetch allowed a document where token ends disagree")
+	}
+	if got := remoteImagesRefusal(endsDoc); got != "css" {
+		t.Errorf("remoteImagesRefusal = %q, want \"css\"", got)
+	}
+
+	// Same token boundary (end == len(doc)) and no CSS in x/net/html's view,
+	// but different token kinds (end tag / comment vs raw text).
+	for _, doc := range []string{"</script>", "<!--a-->"} {
+		if !tokenizerCouldFetchWith(doc, &htmlScanner{doc: doc, raw: "title"}) {
+			t.Errorf("tokenizerCouldFetchWith(%q) allowed a token kind disagreement", doc)
+		}
+	}
+
+	// Both report end-of-tokens (ErrorToken and htmlEnd) while s.end != len(doc).
+	if !tokenizerCouldFetchWith("<a ", &htmlScanner{doc: ""}) {
+		t.Error("tokenizerCouldFetchWith allowed s.end != len(doc) at ErrorToken")
+	}
+}

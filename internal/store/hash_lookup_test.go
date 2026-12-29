@@ -10,12 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/pklnx/archivum/internal/contentcrypt"
 	"github.com/pklnx/archivum/internal/store"
 	"github.com/pklnx/archivum/internal/store/storetest"
 	"github.com/pklnx/archivum/internal/testwait"
@@ -222,6 +226,12 @@ func (w *hashWorld) lookups(sc store.Scope, offline bool) map[string][]sentState
 		w.t.Fatalf("locations of the own message: %+v", d.Locations)
 	}
 	out["message"] = sent()
+	a, err := st.GetMessageAccess(w.ctx, sc, namedHash(hashOwn))
+	w.must(err)
+	if a.Locations != 1 || a.Store != d.Store || a.Size != d.Size {
+		w.t.Fatalf("access of the own message: %+v", a)
+	}
+	out["message access"] = sent()
 	if offline {
 		files, err := st.OfflineFiles(w.ctx, w.reader, w.device, []string{namedHash(hashOwn)})
 		w.must(err)
@@ -598,8 +608,9 @@ func TestHashLookupSamePath(t *testing.T) {
 	for _, scope := range slices.Sorted(maps.Keys(w.scopes)) {
 		sc := w.scopes[scope]
 		for op, fn := range map[string]func(sha string) error{
-			"message":      func(sha string) error { _, err := st.GetMessageDetail(w.ctx, sc, sha); return err },
-			"conversation": func(sha string) error { _, err := st.GetConversation(w.ctx, sc, sha); return err },
+			"message":        func(sha string) error { _, err := st.GetMessageDetail(w.ctx, sc, sha); return err },
+			"message access": func(sha string) error { _, err := st.GetMessageAccess(w.ctx, sc, sha); return err },
+			"conversation":   func(sha string) error { _, err := st.GetConversation(w.ctx, sc, sha); return err },
 			"offline files": func(sha string) error {
 				files, err := st.OfflineFiles(w.ctx, w.reader, w.device, []string{sha})
 				if err == nil && len(files) == 0 {
@@ -659,8 +670,9 @@ func TestHashLookupOneConnection(t *testing.T) {
 	defer cancel()
 	sha := offlineMeta(1).SHA256
 	for op, fn := range map[string]func() error{
-		"message":      func() error { _, err := st.GetMessageDetail(ctx, sc, sha); return err },
-		"conversation": func() error { _, err := st.GetConversation(ctx, sc, sha); return err },
+		"message":        func() error { _, err := st.GetMessageDetail(ctx, sc, sha); return err },
+		"message access": func() error { _, err := st.GetMessageAccess(ctx, sc, sha); return err },
+		"conversation":   func() error { _, err := st.GetConversation(ctx, sc, sha); return err },
 		"offline files": func() error {
 			files, err := st.OfflineFiles(ctx, alice.ID, device, []string{sha})
 			if err == nil && len(files) != 1 {
@@ -783,5 +795,178 @@ func TestHashQueriesListed(t *testing.T) {
 	}
 	for name := range listed {
 		t.Errorf("%s is listed, but no query", name)
+	}
+}
+
+// TestGetMessageAccess checks that GetMessageAccess agrees with
+// GetMessageDetail on store, size, visible location count, account IDs and
+// errors across own, shared, access-by-address, auditor and encrypted
+// scopes, and checks the query plan and 100 concurrent calls on a message
+// with 20,000 locations.
+//
+// Counter-proofs: return 1 instead of int(r.Locations), nil instead of
+// r.AccountIds, or skip rowContent / addressParams in GetMessageAccess:
+// each fails.
+func TestGetMessageAccess(t *testing.T) {
+	w := newHashWorld(t, false, true)
+	// Multi-store message: one copy inside 2024 (the scope period) and one outside (2023).
+	w.mail(`SELECT 'twostores', 'own1', 'f1', 'twostores', NULL::text, '{}'::text[], timestamptz '2024-06-10 00:00Z'
+		UNION ALL SELECT 'twostores', 'own2', 'f1', 'twostores', NULL::text, '{}'::text[], timestamptz '2024-06-11 00:00Z'
+		UNION ALL SELECT 'twostores', 'shared', 'f1', 'twostores', NULL::text, '{}'::text[], timestamptz '2024-06-12 00:00Z'
+		UNION ALL SELECT 'periodsplit', 'own1', 'f1', 'periodsplit', NULL::text, '{}'::text[], timestamptz '2023-06-10 00:00Z'
+		UNION ALL SELECT 'periodsplit', 'shared', 'f1', 'periodsplit', NULL::text, '{}'::text[], timestamptz '2024-06-12 00:00Z'`)
+	w.exec(`SET session_replication_role = replica`)
+	w.exec(`INSERT INTO envelopes (location_id, mail_from, rcpt_to, rcpt_text, received_at, addr_keys, account_id)
+		SELECT l.id, 'a@example.com', '{b@example.com}', 'b@example.com', '2024-06-12', '{b@example.com}', f.account_id
+		FROM message_locations l JOIN folders f ON f.id = l.folder_id JOIN accounts a ON a.id = f.account_id
+		WHERE a.name = 'shared' AND l.message_sha256 IN ($1, $2)`, namedHash("twostores"), namedHash("periodsplit"))
+	w.exec(`RESET session_replication_role`)
+
+	// Auditor grant on sharer's shared account (folder f1, period 2024).
+	var sharerID, groupID, sharedAccID, sharedF1 int64
+	w.must(w.c.QueryRow(w.ctx, `SELECT u.id, u.group_id, a.id, f.id
+		FROM users u JOIN accounts a ON a.owner_id = u.id JOIN folders f ON f.account_id = a.id
+		WHERE u.name = 'sharer' AND a.name = 'shared' AND f.name = 'f1'`).Scan(&sharerID, &groupID, &sharedAccID, &sharedF1))
+	auditor, err := w.st.CreateUserInGroup(w.ctx, store.NewUser{Name: "auditor", PasswordHash: "x", GroupID: groupID, Auditor: true})
+	w.must(err)
+	pFrom, pUntil := day("2024-01-01T00:00:00Z"), day("2025-01-01T00:00:00Z")
+	grantID, err := w.st.CreateGrant(w.ctx, storetest.CredentialVersion(t, w.st, sharerID), store.NewGrant{
+		OwnerID: sharerID, AuditorID: auditor.ID, Label: "audit-2024",
+		Accounts:   []store.GrantAccount{{AccountID: sharedAccID, Folders: []int64{sharedF1}}},
+		PeriodFrom: &pFrom, PeriodUntil: &pUntil,
+		EndsAt: time.Now().Add(24 * time.Hour),
+	})
+	w.must(err)
+	auditorScope, err := w.st.AuditorScope(w.ctx, auditor.ID, grantID)
+	w.must(err)
+
+	scopes := maps.Clone(w.scopes)
+	scopes["auditor"] = auditorScope
+
+	hashes := []string{hashUnknown, hashForeign, hashOwn, hashPopular, hashShared, hashUngranted, "twostores", "periodsplit"}
+	for sname, sc := range scopes {
+		for _, name := range hashes {
+			sha := namedHash(name)
+			d, derr := w.st.GetMessageDetail(w.ctx, sc, sha)
+			a, aerr := w.st.GetMessageAccess(w.ctx, sc, sha)
+			if (derr != nil) != (aerr != nil) || (derr != nil && !errors.Is(aerr, store.ErrNotFound)) {
+				t.Fatalf("%s/%s: detail err=%v, access err=%v", sname, name, derr, aerr)
+			}
+			if derr != nil {
+				continue
+			}
+			var wantAccounts []int64
+			for _, l := range d.Locations {
+				if !slices.Contains(wantAccounts, l.AccountID) {
+					wantAccounts = append(wantAccounts, l.AccountID)
+				}
+			}
+			slices.Sort(wantAccounts)
+			gotAccounts := slices.Clone(a.AccountIDs)
+			slices.Sort(gotAccounts)
+			if a.Store != d.Store || a.Size != d.Size || a.Locations != len(d.Locations) || !slices.Equal(gotAccounts, wantAccounts) {
+				t.Fatalf("%s/%s: access=%+v (accounts=%v), detail store=%d size=%d locs=%d accounts=%v",
+					sname, name, a, gotAccounts, d.Store, d.Size, len(d.Locations), wantAccounts)
+			}
+		}
+	}
+
+	// Revoked auditor grant -> ErrNotFound.
+	w.must(w.st.RevokeGrant(w.ctx, grantID, &sharerID, &sharerID))
+	revokedScope, err := w.st.AuditorScope(w.ctx, auditor.ID, grantID)
+	w.must(err)
+	if _, err := w.st.GetMessageAccess(w.ctx, revokedScope, namedHash(hashShared)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("revoked auditor grant: got %v, want ErrNotFound", err)
+	}
+
+	// Sealed row and encrypted address account: succeed with keys, fail with ErrKeysNotOpen without keys.
+	encWorld := newReadWorld(t, true)
+	encSHA := readMeta(1).SHA256
+	encScope := encWorld.scope(t)
+	if a, err := encWorld.st.GetMessageAccess(encWorld.ctx, encScope, encSHA); err != nil || a.Locations != 1 || a.Size != readMeta(1).Size {
+		t.Fatalf("encrypted with keys: %+v %v", a, err)
+	}
+	encWorld.st.SetContentKeys(nil)
+	if _, err := encWorld.st.GetMessageAccess(encWorld.ctx, encScope, encSHA); !errors.Is(err, contentcrypt.ErrKeysNotOpen) {
+		t.Fatalf("encrypted without keys: got %v, want ErrKeysNotOpen", err)
+	}
+	addrEncScope := encScope
+	addrEncScope.Accounts = []store.ScopeAccount{{
+		ID: encWorld.mail.ID, Name: encWorld.mail.Name, OwnerID: encWorld.erika.ID, Owner: encWorld.erika.Name,
+		Kind: store.KindSMTP, Folders: []int64{},
+		Addresses: []store.ScopeAddress{{Address: "zweite@example.com", From: pFrom, Until: pUntil, Sealed: true}},
+	}}
+	if _, err := encWorld.st.GetMessageAccess(encWorld.ctx, addrEncScope, readMeta(4).SHA256); !errors.Is(err, contentcrypt.ErrKeysNotOpen) {
+		t.Fatalf("encrypted address scope without keys: got %v, want ErrKeysNotOpen", err)
+	}
+
+	// 20,000 locations of a 100-byte message in own1/f1: check query plan and 100 concurrent calls.
+	const locCount = 20_000
+	sha20k := namedHash("many20k")
+	var own1AccID, own1StoreID, own1F1 int64
+	w.must(w.c.QueryRow(w.ctx, `SELECT a.id, a.store_id, f.id FROM accounts a JOIN folders f ON f.account_id = a.id
+		WHERE a.name = 'own1' AND f.name = 'f1'`).Scan(&own1AccID, &own1StoreID, &own1F1))
+	w.exec(`SET session_replication_role = replica`)
+	w.exec(`INSERT INTO messages (sha256, store_id, size, stored_path, subject, message_id, thread_id, sent_at, index_version)
+		VALUES ($1, $2, 100, 'x', 'many', 'many20k', 'many20k', '2024-06-01', 3)`, sha20k, own1StoreID)
+	w.exec(`INSERT INTO message_locations (message_sha256, store_id, folder_id, uidvalidity, uid, attachment_text_ok)
+		SELECT $1, $2, $3, 1, (SELECT coalesce(max(uid), 0) FROM message_locations) + i, true
+		FROM generate_series(1, $4::int) i`, sha20k, own1StoreID, own1F1, locCount)
+	w.exec(`RESET session_replication_role`)
+
+	recSt, recSent := w.recording()
+	full := w.scopes["whole accounts"]
+	a20k, err := recSt.GetMessageAccess(w.ctx, full, sha20k)
+	w.must(err)
+	if a20k.Locations != locCount || a20k.Size != 100 || !slices.Equal(a20k.AccountIDs, []int64{own1AccID}) {
+		t.Fatalf("20k access: %+v", a20k)
+	}
+	sent20k := recSent()
+	for _, mode := range planModes {
+		runs := w.measure(sent20k, mode, "GetMessageSummary")
+		if len(runs) != 1 {
+			t.Fatalf("%s: %d GetMessageSummary runs", mode, len(runs))
+		}
+		checkLookupPlan(t, "20k "+mode, runs[0])
+		top := runs[0].plan["Plan"].(map[string]any)
+		if rows, _ := top["Actual Rows"].(float64); rows != 1 {
+			t.Fatalf("%s: GetMessageSummary returned %v rows, want 1", mode, rows)
+		}
+		t.Logf("20k GetMessageSummary (%s): exec=%vms rows_read=%v", mode, runs[0].plan["Execution Time"], runs[0].counts)
+	}
+
+	const conc = 100
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, conc)
+	for range conc {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := w.st.GetMessageAccess(w.ctx, full, sha20k)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if got.Locations != locCount || got.Size != 100 {
+				errs <- fmt.Errorf("unexpected access: %+v", got)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&mAfter)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	allocBytes := mAfter.TotalAlloc - mBefore.TotalAlloc
+	t.Logf("100 concurrent GetMessageAccess on 20,000 locations: elapsed=%v totalAlloc=%d bytes (%.2f MiB)",
+		elapsed, allocBytes, float64(allocBytes)/(1<<20))
+	if allocBytes > 4<<20 {
+		t.Fatalf("100 concurrent GetMessageAccess allocated %.2f MiB, want <= 4 MiB", float64(allocBytes)/(1<<20))
 	}
 }
