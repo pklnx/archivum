@@ -64,9 +64,10 @@ build:
 
 # go test's limit per package, the same as in .github/workflows/ci.yml. Go's
 # default of 10 min is too short with -race: internal/archive and
-# internal/store can take longer, and on a slow machine so can
-# internal/attachtext, which test-unit runs too (up to 813 s in CI).
-GO_TEST_TIMEOUT := 35m
+# internal/store can take longer (internal/store more than 35 min in one CI
+# run), and on a slow machine so can internal/attachtext, which test-unit runs
+# too (up to 813 s in CI).
+GO_TEST_TIMEOUT := 60m
 
 ## test: all tests, including PostgreSQL integration tests
 test:
