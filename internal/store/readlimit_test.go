@@ -311,6 +311,9 @@ func TestReviewCandidates(t *testing.T) {
 // drop the dropped of a step in longSnippets, and let previewTime.spend do
 // nothing (every step gets the whole time).
 func TestSearchLongTexts(t *testing.T) {
+	// Rows whose time for previews is over show the beginning of their text.
+	// Which rows these are depends on the machine, so here none are.
+	defer store.SetPreviewBudget(time.Hour)()
 	st, url := storetest.NewWithURL(t)
 	ctx := context.Background()
 	keys := storetest.ContentKeys(t)
