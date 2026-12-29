@@ -43,6 +43,8 @@ export const de: Messages = {
   navFolders: "Ordner",
   closeFolders: "Ordner schließen",
   allFolders: "Alle Ordner",
+  tooManyFolders: "Zu viele Ordner, um sie hier zu zeigen.",
+  tooManyFoldersToChoose: "Zu viele Ordner für eine Liste. Hier kannst du nur alle Ordner wählen.",
   navAccounts: "Konten",
   auditorAccess: "Prüferzugang",
   mainNavigation: "Hauptnavigation",
@@ -89,6 +91,7 @@ export const de: Messages = {
   cc: "Kopie",
   date: "Datum",
   foundIn: "Gefunden in",
+  moreLocations: (n) => `und ${n} weitere`,
   renumbered: "umnummeriert",
   renumberedHint: "Der Server hat diesen Ordner später neu nummeriert. Die Nachricht lag vorher hier.",
   goneFromServer: (lastSeen) => (lastSeen ? `nicht mehr auf dem Server, zuletzt gesehen ${lastSeen}` : "nicht mehr auf dem Server"),
@@ -387,6 +390,8 @@ export const de: Messages = {
   wrongLogin: "Benutzername oder Passwort falsch.",
   credentialsChanged: "Dein Passwort, deine 2FA oder deine Passkeys wurden inzwischen geändert. Versuche es noch einmal.",
   userLocked: "Dieser Benutzer ist gesperrt. Bitte einen Admin, ihn zu entsperren.",
+  answersBusy: "Der Server ist ausgelastet. Versuche es gleich noch einmal.",
+  answerTooLarge: "Das ist zu groß, um es zu zeigen.",
   tooManyAttempts: (seconds) =>
     seconds < 60
       ? `Zu viele Fehlversuche. Versuche es in ${seconds} Sekunden erneut.`
@@ -558,6 +563,7 @@ export const de: Messages = {
   runGroupsHead: "Benutzer / Konto / Ordner",
   runYear: "Frist endete",
   runMessages: "Nachrichten",
+  runByAccount: "Zu viele Ordner für eine Liste. Die Zahlen gelten je Konto.",
   runHashes: (listed, total) => (listed < total ? `Hashes (die ersten ${listed} von ${total})` : `Hashes (${total})`),
   runConfirmPrompt: (n) => `Zum Löschen die Anzahl der Nachrichten eingeben (${n}):`,
   runConfirm: "Löschen",

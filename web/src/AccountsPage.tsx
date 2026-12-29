@@ -26,7 +26,7 @@ import { PurgeDialog, PurgeProgress } from "./AccountPurge";
 import { isPlainClick } from "./clicks";
 import { AppModal, DangerModal } from "./DangerModal";
 import { FillForm } from "./FillPanel";
-import { formatCount, formatEvery, formatInterval, relativeTime } from "./format";
+import { formatEvery, formatInterval, relativeTime } from "./format";
 import { t } from "./i18n";
 import { ViewFallback } from "./lazyView";
 import {
@@ -34,6 +34,8 @@ import {
   ErrorText,
   isBusy,
   lastActivity,
+  countFigure,
+  countWords,
   messageCount,
   NewAccount,
   Notice,
@@ -661,6 +663,8 @@ function SharedTable({ accounts, show }: { accounts: SharedAccount[]; show: (key
             {accounts.map((a) => {
               const count = messageCount(a);
               const synced = a.kind === "imap" ? lastSynced(a) : null;
+              // Without its folders the account's last sync is not known.
+              const syncUnknown = a.kind === "imap" && a.foldersOmitted;
               return (
                 <TableRow key={a.key}>
                   <TableHeader scope="row">
@@ -682,7 +686,7 @@ function SharedTable({ accounts, show }: { accounts: SharedAccount[]; show: (key
                         <SignInNeededTag />
                       </>
                     )}
-                    <span className="accounts-table__more app-narrow-only app-text-secondary app-text-small">{t.messageCount(count, formatCount(count))}</span>
+                    <span className="accounts-table__more app-narrow-only app-text-secondary app-text-small">{countWords(count)}</span>
                   </TableHeader>
                   <TableCell>{a.owner}</TableCell>
                   <TableCell>
@@ -698,8 +702,8 @@ function SharedTable({ accounts, show }: { accounts: SharedAccount[]; show: (key
                   <TableCell className="app-wide-only">
                     <TypeTag account={a} />
                   </TableCell>
-                  <TableCell className="app-wide-only app-tabular">{formatCount(count)}</TableCell>
-                  <TableCell className="app-wide-only">{synced ? t.sharedLastSync(relativeTime(synced)) : ""}</TableCell>
+                  <TableCell className="app-wide-only app-tabular">{countFigure(count)}</TableCell>
+                  <TableCell className="app-wide-only">{syncUnknown ? "–" : synced ? t.sharedLastSync(relativeTime(synced)) : ""}</TableCell>
                 </TableRow>
               );
             })}
@@ -785,7 +789,7 @@ function AccountTable({ data, accounts, ...p }: ListProps & { data: AccountsResp
                     {a.name}
                   </AppLink>
                   <span className="accounts-table__more app-narrow-only app-text-secondary app-text-small">
-                    {t.messageCount(count, formatCount(count))} · {activity.text}
+                    {countWords(count)} · {activity.text}
                   </span>
                 </TableHeader>
                 <TableCell className="app-wide-only">
@@ -806,7 +810,7 @@ function AccountTable({ data, accounts, ...p }: ListProps & { data: AccountsResp
                     <EncryptionTag account={a} />
                   </span>
                 </TableCell>
-                <TableCell className="app-wide-only app-tabular">{formatCount(count)}</TableCell>
+                <TableCell className="app-wide-only app-tabular">{countFigure(count)}</TableCell>
                 <TableCell className={activity.error ? "app-wide-only app-text-error" : "app-wide-only"}>{activity.text}</TableCell>
                 <TableCell className="cds--table-column-menu">{menu}</TableCell>
               </TableRow>
@@ -892,9 +896,9 @@ function RemovedRow({ account: a, admin, menus, open, reload, lost }: {
             {a.name}
           </AppLink>
         </span>
-        <span className="accounts-table__more app-narrow-only app-text-secondary app-text-small">{t.messageCount(count, formatCount(count))}</span>
+        <span className="accounts-table__more app-narrow-only app-text-secondary app-text-small">{countWords(count)}</span>
       </TableHeader>
-      <TableCell className="app-wide-only app-tabular">{formatCount(count)}</TableCell>
+      <TableCell className="app-wide-only app-tabular">{countFigure(count)}</TableCell>
       <TableCell>
         {a.purging && <PurgeProgress purge={a.purge} />}
         {!a.purging && cancelled && (

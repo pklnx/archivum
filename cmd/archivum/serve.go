@@ -4,12 +4,35 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/pklnx/archivum/internal/archive"
 	"github.com/pklnx/archivum/internal/config"
 	"github.com/pklnx/archivum/internal/web"
 )
+
+// serveMemoryLimit is the web server's soft limit for Go's memory: it keeps
+// the process within its share of 768 MiB (docs/guide/operations.md,
+// "Hardware and budgets") while the largest answers and the bulk fetch of an
+// offline copy come together. Without it Go lets as much garbage lie as there
+// is live memory. The rest of the share is for what Go does not count and
+// for what it needs over the limit for a moment.
+const serveMemoryLimit = 640 << 20
+
+// memoryLimit is serveMemoryLimit, or -1 to change nothing: where GOMEMLIMIT
+// sets a limit, and where a setting lets the server need more than on the
+// smallest target, so that the limit would only cost processor time.
+func memoryLimit(cfg *config.Config) int64 {
+	if os.Getenv("GOMEMLIMIT") != "" || cfg.JobWorkers > config.DefaultJobWorkers ||
+		cfg.IMAP.FillMaxFolderMessages > config.DefaultFillMaxFolderMessages ||
+		cfg.IMAP.ReconcileMaxMessages > config.DefaultReconcileMaxMessages ||
+		cfg.IMAP.MaxFolders > config.DefaultIMAPMaxFolders {
+		return -1
+	}
+	return serveMemoryLimit
+}
 
 // runServe is serve once its configuration is loaded and has a secret
 // key. It listens at once and answers with the starting handler (#396,
@@ -21,6 +44,7 @@ import (
 // It returns once ctx ends and the server has shut down gracefully. It
 // closes ln.
 func runServe(parent context.Context, cfg *config.Config, log *slog.Logger, ln net.Listener) error {
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(memoryLimit(cfg)))
 	front := web.NewSwap(web.Starting(log, webOptions(cfg)))
 	// Everything of this run ends with ctx, also when the HTTP server
 	// fails: the deferred stops below wait for goroutines that run until

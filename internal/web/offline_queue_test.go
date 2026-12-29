@@ -52,8 +52,7 @@ func newTurnServer(t *testing.T) *turnServer {
 		ts.release[u] = make(chan struct{})
 	}
 	s := &Server{log: slog.New(slog.DiscardHandler), offlineQueue: newOfflineQueue()}
-	ln := make(pipeListener)
-	srv := newHTTPServer("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts.client = pipeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.running.Add(1)
 		defer ts.running.Add(-1)
 		user, _ := strconv.ParseInt(r.Header.Get("X-User"), 10, 64)
@@ -73,6 +72,14 @@ func newTurnServer(t *testing.T) *turnServer {
 			}
 		})
 	}))
+	return ts
+}
+
+// pipeClient is a client of the real server with its timeouts, over
+// connections in memory. Each request has its own.
+func pipeClient(t *testing.T, h http.Handler) *http.Client {
+	ln := make(pipeListener)
+	srv := newHTTPServer("", h)
 	done := make(chan struct{})
 	go func() { defer close(done); _ = srv.Serve(ln) }()
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -84,13 +91,12 @@ func newTurnServer(t *testing.T) *turnServer {
 			return nil, ctx.Err()
 		}
 	}}
-	ts.client = &http.Client{Transport: transport}
 	t.Cleanup(func() {
 		transport.CloseIdleConnections()
 		_ = srv.Close()
 		<-done
 	})
-	return ts
+	return &http.Client{Transport: transport}
 }
 
 type turnResult struct {

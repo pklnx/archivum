@@ -640,6 +640,8 @@ paths:
                 $ref: "#/components/schemas/TwoFactor"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
     delete:
       tags: [profile]
       operationId: disableTwoFactor
@@ -802,6 +804,8 @@ paths:
                       $ref: "#/components/schemas/Passkey"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/profile/passkeys/begin:
     post:
@@ -1308,7 +1312,8 @@ paths:
       operationId: listOfflineLocations
       summary: Walk the locations of an account
       description: |
-        Up to 1,000 locations per page, by folder, UIDVALIDITY and UID.
+        Up to 1,000 locations per page, fewer when they are large, by
+        folder, UIDVALIDITY and UID.
         Without `after` the walk begins and is recorded as
         `device.sync_start` before the page is sent; the further pages are
         not recorded.
@@ -1529,7 +1534,8 @@ paths:
         "429":
           description: |
             Nothing changed; send the same again after `Retry-After`. Another
-            change of the user is running, or the user reached 60 write
+            change of the user is running, the server is busy with other
+            answers (code answers_busy), or the user reached 60 write
             requests in a minute or 50,000 changed messages in 24 hours, over
             all their devices and API keys.
           headers:
@@ -1572,6 +1578,8 @@ paths:
                       $ref: "#/components/schemas/Device"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/profile/devices/{id}:
     parameters:
@@ -1618,6 +1626,8 @@ paths:
                       $ref: "#/components/schemas/APIKey"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
     post:
       tags: [profile]
       operationId: createAPIKey
@@ -1727,6 +1737,8 @@ paths:
                 $ref: "#/components/schemas/Notifications"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
     put:
@@ -1886,6 +1898,8 @@ paths:
                       $ref: "#/components/schemas/AdminUser"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
     post:
@@ -2240,6 +2254,8 @@ paths:
                       $ref: "#/components/schemas/UserAccount"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
         "404":
@@ -2271,6 +2287,8 @@ paths:
                       $ref: "#/components/schemas/Device"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnlyNotSelf"
         "404":
@@ -2356,6 +2374,8 @@ paths:
                               type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
 
@@ -2415,6 +2435,8 @@ paths:
                               type: boolean
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
 
@@ -2460,6 +2482,8 @@ paths:
                       $ref: "#/components/schemas/Group"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
     post:
@@ -2619,6 +2643,8 @@ paths:
                     type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
     post:
@@ -2726,6 +2752,8 @@ paths:
                       $ref: "#/components/schemas/LegalHold"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
     post:
@@ -2878,6 +2906,8 @@ paths:
                       $ref: "#/components/schemas/DeletionRun"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
     post:
@@ -2969,8 +2999,13 @@ paths:
                           enum: [pending, deleted, kept]
                   listed:
                     type: integer
+                  foldersOmitted:
+                    type: boolean
+                    description: "There were too many folders for this answer: the groups are by account and their folder is empty."
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
         "404":
@@ -3065,6 +3100,8 @@ paths:
                       $ref: "#/components/schemas/AuditorGrant"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
     post:
       tags: [auditors]
       operationId: createAuditorGrant
@@ -3182,6 +3219,8 @@ paths:
                 $ref: "#/components/schemas/AuditorGrant"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NoSuchGrant"
     patch:
@@ -3353,6 +3392,7 @@ paths:
             type: string
         - name: limit
           in: query
+          description: The most entries of a page. A page with long entries can hold fewer; nextCursor then leads on.
           schema:
             type: integer
             minimum: 1
@@ -3378,6 +3418,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           description: "`user`, `actor` or `group` from a user who is not an admin, checked before the values themselves."
           content:
@@ -3568,6 +3610,8 @@ paths:
                   - $ref: "#/components/schemas/UsageMember"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           description: An auditor, or an API key.
           content:
@@ -4085,6 +4129,8 @@ paths:
                   $ref: "#/components/schemas/UserAddressAccess"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
         "404":
@@ -4118,6 +4164,8 @@ paths:
                 $ref: "#/components/schemas/PurgePreview"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
         "404":
@@ -4686,6 +4734,8 @@ paths:
                 $ref: "#/components/schemas/SMTPCredentials"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "403":
           $ref: "#/components/responses/AdminOnly"
         "404":
@@ -5153,7 +5203,7 @@ paths:
         - apiKey: [read]
         - deviceToken: [read]
       summary: One message
-      description: Headers, plain text, attachment list and every location.
+      description: Headers, plain text, attachment list and up to 1,000 locations.
       responses:
         "200":
           description: The message.
@@ -5507,7 +5557,7 @@ components:
           schema:
             $ref: "#/components/schemas/Retry"
     TooManyRequests:
-      description: Too many attempts.
+      description: Too many attempts, or the server is busy with other answers (code answers_busy).
       headers:
         Retry-After:
           description: Seconds to wait.
@@ -5866,13 +5916,14 @@ components:
           type: string
         code:
           type: string
-          enum: [too_many_checks, code_limit, device_signins_open]
+          enum: [too_many_checks, code_limit, device_signins_open, answers_busy]
           description: |
             `too_many_checks`: a limit of IMAP login checks refused the
             request. `code_limit`: three confirmation codes of a
             notification address were sent in the last hour.
             `device_signins_open`: five confirmed device sign-ins of the
             user (1000 on the server) are waiting for their app.
+            `answers_busy`: too many large answers are being made or sent.
         retryAfter:
           type: integer
           description: Seconds.
@@ -6005,6 +6056,9 @@ components:
                 description: The granted folders; null for all folders.
                 items:
                   type: string
+              foldersOmitted:
+                type: boolean
+                description: The folder list was too large for this answer.
     AuditorAccounts:
       type: object
       description: "`GET /api/accounts` for an auditor."
@@ -6042,6 +6096,9 @@ components:
                       type: string
                     delimiter:
                       type: [string, "null"]
+              foldersOmitted:
+                type: boolean
+                description: The folder list was too large for this answer.
               encryption:
                 $ref: "#/components/schemas/ContentEncryption"
         manage:
@@ -7320,6 +7377,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Folder"
+        foldersOmitted:
+          type: boolean
+          description: The folder list was too large for this answer.
         sync:
           $ref: "#/components/schemas/SyncState"
         goneMessages:
@@ -7510,6 +7570,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Folder"
+        foldersOmitted:
+          type: boolean
+          description: The folder list was too large for this answer.
         auth:
           type: string
           enum: [password, oauth2]
@@ -8303,7 +8366,7 @@ components:
       allOf:
         - $ref: "#/components/schemas/MessageSummary"
         - type: object
-          required: [messageId, to, cc, dateHeader, text, hasHtml, truncated, parts, locations, remoteImagesRefused]
+          required: [messageId, to, cc, dateHeader, text, hasHtml, truncated, parts, locations, locationsTotal, remoteImagesRefused]
           properties:
             messageId:
               type: string
@@ -8335,6 +8398,10 @@ components:
               type: array
               items:
                 $ref: "#/components/schemas/Location"
+            locationsTotal:
+              type: integer
+              format: int64
+              description: The number of locations. More than the list holds when there are over 1,000 or they are large.
             retainUntil:
               type: [string, "null"]
               format: date-time
@@ -8550,6 +8617,9 @@ components:
           type: array
           items:
             type: string
+        foldersOmitted:
+          type: boolean
+          description: The folder list was too large for this answer.
     HoldFilter:
       type: object
       additionalProperties: false

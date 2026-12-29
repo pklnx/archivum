@@ -98,10 +98,14 @@ JOIN customer_groups g ON g.id = u.group_id
 WHERE a.owner_id = @user_id::bigint AND a.content_encryption <> 'off' AND g.no_offline_copies;
 
 -- name: OfflineFolders :many
--- The folders of the accounts, as the devices see them.
-SELECT f.id, f.account_id, f.name, f.delimiter, f.uidvalidity
-FROM folders f WHERE f.account_id = ANY (@offline_accounts::bigint[])
-ORDER BY f.account_id, f.id;
+-- The next folders of an account of the user, as the devices see them, by
+-- ID: an account can have more than an answer may hold at once.
+SELECT f.id, f.name, f.delimiter, f.uidvalidity
+FROM folders f
+JOIN accounts a ON a.id = f.account_id
+WHERE f.account_id = @account_id AND a.owner_id = @user_id::bigint AND f.id > @after
+ORDER BY f.id
+LIMIT @row_limit;
 
 -- name: OfflineStores :many
 -- Every store the accounts' locations can be in: the store each writes

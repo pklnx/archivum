@@ -472,22 +472,37 @@ func (q *Queries) OfflineFiles(ctx context.Context, arg OfflineFilesParams) ([]O
 }
 
 const offlineFolders = `-- name: OfflineFolders :many
-SELECT f.id, f.account_id, f.name, f.delimiter, f.uidvalidity
-FROM folders f WHERE f.account_id = ANY ($1::bigint[])
-ORDER BY f.account_id, f.id
+SELECT f.id, f.name, f.delimiter, f.uidvalidity
+FROM folders f
+JOIN accounts a ON a.id = f.account_id
+WHERE f.account_id = $1 AND a.owner_id = $2::bigint AND f.id > $3
+ORDER BY f.id
+LIMIT $4
 `
+
+type OfflineFoldersParams struct {
+	AccountID int64
+	UserID    int64
+	After     int64
+	RowLimit  int32
+}
 
 type OfflineFoldersRow struct {
 	ID          int64
-	AccountID   int64
 	Name        string
 	Delimiter   *string
 	Uidvalidity int64
 }
 
-// The folders of the accounts, as the devices see them.
-func (q *Queries) OfflineFolders(ctx context.Context, offlineAccounts []int64) ([]OfflineFoldersRow, error) {
-	rows, err := q.db.Query(ctx, offlineFolders, offlineAccounts)
+// The next folders of an account of the user, as the devices see them, by
+// ID: an account can have more than an answer may hold at once.
+func (q *Queries) OfflineFolders(ctx context.Context, arg OfflineFoldersParams) ([]OfflineFoldersRow, error) {
+	rows, err := q.db.Query(ctx, offlineFolders,
+		arg.AccountID,
+		arg.UserID,
+		arg.After,
+		arg.RowLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +512,6 @@ func (q *Queries) OfflineFolders(ctx context.Context, offlineAccounts []int64) (
 		var i OfflineFoldersRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.AccountID,
 			&i.Name,
 			&i.Delimiter,
 			&i.Uidvalidity,

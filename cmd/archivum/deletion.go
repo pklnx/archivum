@@ -92,7 +92,7 @@ func printRunHolds(cmd *cobra.Command, a *app, run *store.DeletionRun) error {
 }
 
 func printRunSummary(cmd *cobra.Command, a *app, runID int64) error {
-	groups, err := a.store.DeletionRunSummary(cmd.Context(), runID)
+	groups, _, err := a.store.DeletionRunSummary(cmd.Context(), runID)
 	if err != nil || len(groups) == 0 {
 		return err
 	}

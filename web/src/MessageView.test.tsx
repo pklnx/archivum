@@ -9,7 +9,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageView } from "./MessageView";
-import type { ConversationEntry, Location, MessageDetail } from "./api";
+import { UNAUTHORIZED_EVENT, type ConversationEntry, type Location, type MessageDetail } from "./api";
 import { applySettings, messagesFor, t } from "./i18n";
 import { locationLabel } from "./format";
 
@@ -27,7 +27,7 @@ function message(over: Partial<MessageDetail> = {}): MessageDetail {
     id, size: 1000, subject: "Photos from the weekend", from: "Sam Taylor <sam@example.org>", sentAt: "2026-10-01T09:00:00Z",
     sortAt: "2026-10-01T09:00:00Z", hasAttachment: false, messageId: "<m@example.org>", to: "alex@example.org", cc: "",
     dateHeader: "", text: "Hi Alex,\n\nsee you.\n\n> older\n>> oldest", hasHtml: true, truncated: false, parts: [],
-    locations: [location()], retainUntil: null, remoteImagesRefused: false, ...over,
+    locations: [location()], locationsTotal: over.locations?.length ?? 1, retainUntil: null, remoteImagesRefused: false, ...over,
   };
 }
 
@@ -148,6 +148,87 @@ describe("the HTML frame (regression, #168 part 4b)", () => {
     expect(within(article).queryByTitle(t.messageContent)).toBeNull();
     expect(within(article).queryByRole("button", { name: t.loadRemoteImages })).toBeNull();
     expect(within(article).getByText(t.showQuote)).toBeTruthy();
+  });
+});
+
+describe("an error answer in the HTML frame", () => {
+  /** The frame loads an answer: jsdom has none, so its document is a stand-in. */
+  function answer(frame: HTMLElement, body: string, contentType = "application/json") {
+    const doc = document.implementation.createHTMLDocument("");
+    doc.body.textContent = body;
+    Object.defineProperty(doc, "URL", { value: `${window.location.origin}/api/messages/${id}/html` });
+    Object.defineProperty(doc, "contentType", { value: contentType });
+    Object.defineProperty(frame, "contentDocument", { value: doc, configurable: true });
+    act(() => void frame.dispatchEvent(new Event("load")));
+  }
+  const frameIn = (article: HTMLElement) => within(article).getByTitle(t.messageContent);
+  const sessionReads = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === "/api/session").length;
+  /** The session as /api/session answers it, 401 without one; everything else as before. */
+  function session(status: number) {
+    const others = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      url === "/api/session" ? new Response(JSON.stringify(status === 200 ? { user: { name: "alex" } } : { error: "login required" }), { status }) : others(url, init),
+    );
+  }
+
+  it.each([
+    ["en", { error: "busy", code: "answers_busy", retryAfter: 5 }, "Could not load message: The server is busy. Try again in a moment.", 0],
+    ["de", { error: "busy", code: "answers_busy", retryAfter: 5 }, "Nachricht konnte nicht geladen werden: Der Server ist ausgelastet. Versuche es gleich noch einmal.", 0],
+    ["en", { error: "large", code: "answer_too_large" }, "Could not load message: This is too large to show.", 0],
+    ["de", { error: "large", code: "answer_too_large" }, "Nachricht konnte nicht geladen werden: Das ist zu groß, um es zu zeigen.", 0],
+    ["en", { error: "not found" }, "Could not load message: not found", 1],
+    ["en", "host not allowed", "This page could not be loaded", 1],
+    ["de", "host not allowed", "Diese Seite konnte nicht geladen werden", 1],
+    ["en", null, "This page could not be loaded", 1],
+  ])("shows a text in place of the frame (%s, %o)", async (lang, body, text, reads) => {
+    applySettings({ language: lang, locale: lang });
+    session(200);
+    const gate = vi.fn();
+    window.addEventListener(UNAUTHORIZED_EVENT, gate);
+    const article = await show();
+    const plain = typeof body === "string";
+    answer(frameIn(article), plain ? body : JSON.stringify(body), plain ? "text/plain" : "application/json");
+    expect(within(article).getByRole("alert").textContent).toBe(text);
+    expect(within(article).queryByTitle(t.messageContent)).toBeNull();
+    await act(async () => {});
+    expect(sessionReads()).toBe(reads);
+    // The session is alive: the gate has nothing to do.
+    expect(gate).not.toHaveBeenCalled();
+    window.removeEventListener(UNAUTHORIZED_EVENT, gate);
+  });
+
+  it.each([
+    ["the session ended", 401, { error: "login required" }],
+    ["a grant must be chosen", 200, { error: "choose a grant", grantSelectionRequired: true }],
+  ])("calls the login gate when %s", async (_, status, body) => {
+    session(status);
+    const called = new Promise((resolve) => window.addEventListener(UNAUTHORIZED_EVENT, resolve, { once: true }));
+    answer(frameIn(await show()), JSON.stringify(body));
+    await called;
+  });
+
+  it("leaves a mail alone, and asks again with the text view and back", async () => {
+    const article = await show();
+    const frame = frameIn(article);
+    answer(frame, "{}", "text/html");
+    expect(frameIn(article)).toBe(frame);
+    expect(within(article).queryByRole("alert")).toBeNull();
+    answer(frame, JSON.stringify({ code: "answers_busy" }));
+    fireEvent.click(within(article).getByRole("button", { name: t.showText }));
+    expect(within(article).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(article).getByRole("button", { name: t.showHTML }));
+    expect(within(article).queryByRole("alert")).toBeNull();
+    expect(frameIn(article)).not.toBe(frame);
+  });
+
+  it("ignores a late load of the frame it replaced", async () => {
+    const article = await show();
+    const old = frameIn(article);
+    fireEvent.click(within(article).getByRole("button", { name: t.loadRemoteImages }));
+    const now = frameIn(article);
+    answer(old, JSON.stringify({ code: "answers_busy" }));
+    expect(within(article).queryByRole("alert")).toBeNull();
+    expect(frameIn(article)).toBe(now);
   });
 });
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -244,6 +245,9 @@ type grantJSON struct {
 type grantAccountJSON struct {
 	Name    string   `json:"name"`
 	Folders []string `json:"folders"`
+	// FoldersOmitted: only some folders are granted, but their names were
+	// too large for the answer. Folders is empty then, never null.
+	FoldersOmitted bool `json:"foldersOmitted,omitempty"`
 }
 
 func toGrantJSON(g store.AuditorGrant, now time.Time) grantJSON {
@@ -272,9 +276,14 @@ func toGrantJSON(g store.AuditorGrant, now time.Time) grantJSON {
 		out.State = "suspended"
 	}
 	for _, a := range g.Accounts {
-		out.Accounts = append(out.Accounts, grantAccountJSON{Name: a.Name, Folders: a.Folders})
+		out.Accounts = append(out.Accounts, grantAccountJSON{Name: a.Name, Folders: a.Folders, FoldersOmitted: a.FoldersOmitted})
 	}
 	return out
+}
+
+// foldersOmitted reports that folder names of the grant were left out.
+func foldersOmitted(g store.AuditorGrant) bool {
+	return slices.ContainsFunc(g.Accounts, func(a store.AuditorGrantAccount) bool { return a.FoldersOmitted })
 }
 
 // handleListGrants lists the caller's grants with their history: an
@@ -298,6 +307,7 @@ func (s *Server) handleListGrants(w http.ResponseWriter, r *http.Request) {
 	for _, g := range grants {
 		out = append(out, toGrantJSON(g, now))
 	}
+	s.logOmitted(r, slices.ContainsFunc(grants, foldersOmitted))
 	s.writeJSON(w, http.StatusOK, map[string]any{"grants": out})
 }
 
@@ -327,6 +337,7 @@ func (s *Server) handleGetGrant(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
+	s.logOmitted(r, foldersOmitted(*g))
 	s.writeJSON(w, http.StatusOK, toGrantJSON(*g, time.Now()))
 }
 

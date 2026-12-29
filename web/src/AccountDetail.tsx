@@ -13,6 +13,7 @@ import {
   AccountForm,
   FolderForm,
   isBusy,
+  countFigure,
   messageCount,
   Notice,
   PostfixPanel,
@@ -168,7 +169,7 @@ export function AccountDetail(p: AccountDetailProps) {
           ),
         };
   const tiles = [
-    { label: t.messages, value: <span className="app-tabular">{formatCount(messageCount(a))}</span> },
+    { label: t.messages, value: <span className="app-tabular">{countFigure(messageCount(a))}</span> },
     ...(a.kind === "imap" && !a.removed && a.goneMessages > 0
       ? [
           {
@@ -181,7 +182,7 @@ export function AccountDetail(p: AccountDetailProps) {
           },
         ]
       : []),
-    { label: s.foldersArchived, value: <span className="app-tabular">{formatCount(a.folders.length)}</span> },
+    { label: s.foldersArchived, value: <span className="app-tabular">{countFigure(a.foldersOmitted ? null : a.folders.length)}</span> },
     ...(p.counting
       ? [
           {
@@ -541,6 +542,7 @@ function FolderView({ account: a }: { account: Account }) {
   const s = settingsText();
   return (
     <div className="app-lines">
+      {a.foldersOmitted && <p className="app-text-secondary">{t.tooManyFolders}</p>}
       {a.folders.length > 0 && (
         <ul className="app-inline-list">
           {a.folders.map((f) => (

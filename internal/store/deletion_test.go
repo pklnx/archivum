@@ -112,7 +112,7 @@ func TestDeletionRunLifecycle(t *testing.T) {
 	if got := f.candidateShas(run.ID); !slices.Equal(got, []string{hashOf('b')}) {
 		t.Fatalf("candidates %v", got)
 	}
-	groups, err := f.st.DeletionRunSummary(f.ctx, run.ID)
+	groups, _, err := f.st.DeletionRunSummary(f.ctx, run.ID)
 	if err != nil || len(groups) != 1 || groups[0].Owner != "alice" || groups[0].Account != "work" || groups[0].Year != 2011 || groups[0].Messages != 1 {
 		t.Fatalf("summary %+v %v", groups, err)
 	}
@@ -188,7 +188,7 @@ func TestDeletionRunSummaryRuleZoneWest(t *testing.T) {
 	}
 	f.save(inbox, hashOf('a'), "a", old, old)
 	run := f.propose()
-	groups, err := f.st.DeletionRunSummary(f.ctx, run.ID)
+	groups, _, err := f.st.DeletionRunSummary(f.ctx, run.ID)
 	if err != nil || len(groups) != 1 || groups[0].Year != 2011 || groups[0].Messages != 1 {
 		t.Fatalf("summary %+v %v", groups, err)
 	}

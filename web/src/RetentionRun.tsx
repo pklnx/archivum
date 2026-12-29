@@ -314,6 +314,7 @@ function RunGroups({ review, title, customerGroups }: { review: DeletionReview; 
       <h2 id={`${id}-groups`} className="type-heading-03">
         {title}
       </h2>
+      {review.foldersOmitted && <p className="app-text-secondary">{t.runByAccount}</p>}
       {multi && <GroupFilter id={`${id}-filter`} groups={customerGroups} value={chosen} set={setFilter} />}
       <TableContainer className="run-groups app-table">
         <Table size="sm" aria-label={t.runGroupsHead}>
@@ -329,7 +330,7 @@ function RunGroups({ review, title, customerGroups }: { review: DeletionReview; 
             {rows.map((g) => (
               <TableRow key={`${g.owner}/${g.account}/${g.folder}/${g.year}`}>
                 <TableCell>
-                  <PathText text={`${g.owner || "-"} / ${g.account} / ${g.folder}`} />
+                  <PathText text={[g.owner || "-", g.account, ...(review.foldersOmitted ? [] : [g.folder])].join(" / ")} />
                 </TableCell>
                 {multi && <TableCell className="app-wide-only">{g.group?.name ?? rt.noGroup}</TableCell>}
                 <TableCell className="app-tabular">{g.year}</TableCell>

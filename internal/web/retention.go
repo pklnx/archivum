@@ -50,6 +50,9 @@ type retentionAccountJSON struct {
 	// Group is the owner's customer group; null without an owner.
 	Group   *groupRefJSON `json:"group"`
 	Folders []string      `json:"folders"`
+	// FoldersOmitted: Folders is empty because the lists were too large for
+	// the answer.
+	FoldersOmitted bool `json:"foldersOmitted,omitempty"`
 }
 
 type retentionRulesJSON struct {
@@ -97,12 +100,15 @@ func (s *Server) handleListRetentionRules(w http.ResponseWriter, r *http.Request
 			CreatedAt: x.CreatedAt, CreatedBy: x.CreatedBy,
 		})
 	}
+	omitted := false
 	for _, a := range accounts {
 		out.Accounts = append(out.Accounts, retentionAccountJSON{
 			ID: a.ID, Name: a.Name, Kind: string(a.Kind), Removed: a.Removed, Owner: a.Owner,
-			Group: groupRef(a.GroupID, a.Group), Folders: a.Folders,
+			Group: groupRef(a.GroupID, a.Group), Folders: a.Folders, FoldersOmitted: a.FoldersOmitted,
 		})
+		omitted = omitted || a.FoldersOmitted
 	}
+	s.logOmitted(r, omitted)
 	s.writeJSON(w, http.StatusOK, out)
 }
 
@@ -562,12 +568,12 @@ func (s *Server) handleGetDeletionRun(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
-	groups, err := s.store.DeletionRunSummary(r.Context(), id)
+	groups, byAccount, err := s.store.DeletionRunSummary(r.Context(), id)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	candidates, err := s.store.DeletionCandidates(r.Context(), id)
+	candidates, err := s.store.ReviewCandidates(r.Context(), id, maxReviewCandidates)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
@@ -577,19 +583,20 @@ func (s *Server) handleGetDeletionRun(w http.ResponseWriter, r *http.Request) {
 		Groups     []deletionGroupJSON     `json:"groups"`
 		Candidates []deletionCandidateJSON `json:"candidates"`
 		Listed     int                     `json:"listed"`
-	}{Run: toRunJSON(run), Groups: make([]deletionGroupJSON, 0, len(groups)), Candidates: []deletionCandidateJSON{}}
+		// FoldersOmitted: too many folders for the answer, so the groups
+		// are by account and their folder is empty.
+		FoldersOmitted bool `json:"foldersOmitted,omitempty"`
+	}{Run: toRunJSON(run), Groups: make([]deletionGroupJSON, 0, len(groups)), Candidates: make([]deletionCandidateJSON, 0, len(candidates)), FoldersOmitted: byAccount}
 	for _, g := range groups {
 		out.Groups = append(out.Groups, deletionGroupJSON{
 			Owner: g.Owner, Account: g.Account, Folder: g.Folder, Group: groupRef(g.GroupID, g.CustomerGroup), Year: g.Year, Messages: g.Messages,
 		})
 	}
-	for i, c := range candidates {
-		if i == maxReviewCandidates {
-			break
-		}
+	for _, c := range candidates {
 		out.Candidates = append(out.Candidates, deletionCandidateJSON{SHA256: c.SHA256, Size: c.Size, RetainUntil: c.RetainUntil, State: c.State})
 	}
 	out.Listed = len(out.Candidates)
+	s.logOmitted(r, byAccount)
 	s.writeJSON(w, http.StatusOK, out)
 }
 

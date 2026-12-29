@@ -1364,13 +1364,14 @@ own form.
   `status IN ('ok', 'truncated')` instead of `body_text IS NOT NULL`, which
   is NULL for every sealed text: a failed extraction has only the file
   name's `a` tokens, and a negation would match it.
-- **Snippets.** With a query, `SearchMessagesPage` and `SearchThreadsPage`
-  return `sealed_body` of the sealed rows on the page; Go opens the bodies,
-  and the texts of sealed attachments that `AttachmentSnippets` returns with
-  their sealed values, and one statement (`Headlines`) runs `ts_headline`
-  over them as parameters, with the preview query, the limits and the marks
-  of the plaintext snippets ([Search](#search), "Snippets"). Nothing is
-  stored or logged.
+- **Snippets.** With a query, `SealedBodies` returns `sealed_body` of the
+  sealed rows on the page; Go opens the bodies, and the texts of sealed
+  attachments that `AttachmentSnippets` returns with their sealed values, and
+  `Headlines` runs `ts_headline` over them as parameters, with the preview
+  query, the limits and the marks of the plaintext snippets
+  ([Search](#search), "Snippets"). This goes in steps of a few rows, so that
+  the long texts of a page are never in memory together (`longSnippets`).
+  Nothing is stored or logged.
 - **Threads and conversations.** The thread key is
   `COALESCE(thread_id, thread_tag, sha256)`. `GetConversation` opens the
   message it is shown for and passes its keys: its thread ID (or hash),
@@ -2584,8 +2585,8 @@ it in the query. Four things bound this:
   rows the first 240 characters of their text. The budget is checked between
   rows, so a statement can take one text longer; on texts of 256 KiB made for
   it, one took about 5 seconds and up to 100 MB (measured, not proven). It
-  counts per statement, so a page with slow rows of all three kinds can take three times
-  as long. There is no statement timeout: it would turn a slow search
+  counts per kind of statement, over all its steps, so a page with slow rows of all
+  three kinds can take three times as long. There is no statement timeout: it would turn a slow search
   into an error, and PostgreSQL's text parser does not react to it.
 - **Old text.** All three statements put a blank after every 510 printable
   ASCII characters without one, and into `<!--`, as `mime.IndexText` does
@@ -3646,13 +3647,43 @@ the `Host` header and, for state-changing requests, the `Origin` and the
 content type; see [Security](../reference/security.md). The UI keeps its state
 in the URL and talks only to the API.
 
+**Large answers.** Every `GET` under `/api/` that needs a login takes a turn in
+`answerGate` before its handler runs. The route table holds its reservation; a
+new route gets the default. The queries of the request are counted
+(`store.WithReadLimit`). A request that loads more than the first limit starts
+again with a larger reservation, so a `GET` handler must write nothing, no
+audit entry either, before its last read. A list with a cursor reads through
+`store.InPages`, which shortens the page. Data that is dropped before the next
+is read counts afresh. Take no turn while holding a database connection.
+`POST /api/annotations` takes the default turn itself, after the user's own
+place among the writes (`annotationTurns`) and before it changes anything. As a
+write it has no second try and no limit on its reads; the limits of an entry
+bound its answer.
+
+Attachments and original files take a place among the streams instead, which
+stands for the little that a copy in pieces holds. Reading through a mail to an
+attachment holds more, the header of one part after the other, so
+`handleMessagePart` takes a second turn for it (`partWalks`) and gives it back
+before it sends the first byte of the attachment. Whoever holds this turn waits
+for no client and for no other turn. A walk over a mail (`internal/mime`)
+bounds the headers that it reads and lets go of them before it gives out the
+body. Memory that is used only for a moment counts too, because Go frees it
+with a delay. `serve` therefore also sets a soft memory limit
+(`serveMemoryLimit`), which keeps the process within its share of the memory in
+[Hardware and budgets](../guide/operations.md#hardware-and-budgets).
+
 **Turns for mail answers.** The HTML view and the message JSON are built two
-at a time, one per user (`contentturn.go`). A request reserves memory, as an
-estimate, by the size of the stored mail and, for the message JSON, also by
-the number of its locations, and keeps the size of its answer until the client
-has read it or 5 minutes have passed. A new answer starts only if its
-reservation fits into 88 MiB per user and 248 MiB in all. Users take turns, so
-one user's many requests do not hold up another. A waiting request gets no
-error; it is answered later. Three or more users who leave large answers
-unread can delay everyone else, for up to 5 minutes at a time. Attachments are
-streamed and take no turn.
+at a time, one per user (`contentturn.go`), once the request has its turn in
+`answerGate`. A request reserves memory, as an estimate, by the size of the
+stored mail and, for the message JSON, also by the number of its locations, and
+keeps the size of its answer until the client has read it or 5 minutes have
+passed. A new answer starts only if its reservation fits into 104 MiB per user
+and 376 MiB in all. The content queue holds the built buffer, which can be
+about twice the length of the answer (mostly plain text), while `answerGate`
+counts the length of the answer; the two limits together bound the memory. A
+request that `answerGate` let in can therefore still wait here for clients that
+leave large answers unread and have up to 5 minutes to read them. Clients that
+leave answers unread can also fill the gate: other requests then wait there for
+up to 40 seconds and get `429`. The wait here has no limit of its own; users
+take turns, and a build waits for nothing in `answerGate`. Attachments are
+streamed and take no turn here.

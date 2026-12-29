@@ -155,17 +155,32 @@ ORDER BY g.created_at DESC, g.id DESC;
 
 -- name: ListOwnerGrantAccounts :many
 -- The accounts of an owner's grants that the owner still owns, with the
--- names of their granted folders.
+-- names of their granted folders. An account whose key, grant_id/account_id,
+-- is in omit comes without them: the lists can be too large for one answer.
 SELECT ga.grant_id, a.id AS account_id, a.name, ga.all_folders,
        array(SELECT f.name FROM auditor_grant_folders gf
              JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
              WHERE gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+               AND NOT (ga.grant_id || '/' || ga.account_id) = ANY (@omit::text[])
              ORDER BY f.name)::text[] AS folders
 FROM auditor_grant_accounts ga
 JOIN auditor_grants g ON g.id = ga.grant_id
 JOIN accounts a ON a.id = ga.account_id AND a.owner_id = g.owner_id AND a.kind <> 'smtp'
 WHERE g.owner_id = @owner_id
 ORDER BY ga.grant_id, a.name, a.id;
+
+-- name: OwnerGrantFolderSizes :many
+-- How much the folders of ListOwnerGrantAccounts load per grant and account,
+-- the smallest list first (as FolderListSizes), with the key that omit takes.
+SELECT (ga.grant_id || '/' || ga.account_id)::text AS key, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + @row_cost::int)::bigint AS size
+FROM auditor_grant_accounts ga
+JOIN auditor_grants g ON g.id = ga.grant_id
+JOIN accounts a ON a.id = ga.account_id AND a.owner_id = g.owner_id AND a.kind <> 'smtp'
+JOIN auditor_grant_folders gf ON gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
+WHERE g.owner_id = @owner_id
+GROUP BY ga.grant_id, ga.account_id
+ORDER BY size, ga.grant_id, ga.account_id;
 
 -- name: ListAuditorGrants :many
 -- An auditor's grants whose owner is in the auditor's current group,
@@ -182,16 +197,29 @@ ORDER BY g.created_at DESC, g.id DESC;
 
 -- name: ListAuditorGrantAccounts :many
 -- The accounts of the auditor's active grants, only through the active
--- view: an ended grant shows no accounts (coordinator decision 31).
+-- view: an ended grant shows no accounts (coordinator decision 31). omit as
+-- in ListOwnerGrantAccounts.
 SELECT ga.grant_id, a.id AS account_id, a.name, ga.all_folders,
        array(SELECT f.name FROM auditor_grant_folders gf
              JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
              WHERE gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+               AND NOT (ga.grant_id || '/' || ga.account_id) = ANY (@omit::text[])
              ORDER BY f.name)::text[] AS folders
 FROM active_auditor_grant_accounts ga
 JOIN accounts a ON a.id = ga.account_id
 WHERE ga.auditor_id = @auditor_id::bigint
 ORDER BY ga.grant_id, a.name, a.id;
+
+-- name: AuditorGrantFolderSizes :many
+-- How much the folders of ListAuditorGrantAccounts load per grant and account,
+-- the smallest list first (as FolderListSizes), with the key that omit takes.
+SELECT (ga.grant_id || '/' || ga.account_id)::text AS key, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + @row_cost::int)::bigint AS size
+FROM active_auditor_grant_accounts ga
+JOIN auditor_grant_folders gf ON gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
+WHERE ga.auditor_id = @auditor_id::bigint
+GROUP BY ga.grant_id, ga.account_id
+ORDER BY size, ga.grant_id, ga.account_id;
 
 -- name: GrantOwner :one
 -- The owner of a grant, for an admin's grant filter of the Log.

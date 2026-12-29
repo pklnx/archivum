@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/pklnx/archivum/internal/contentcrypt"
 	"github.com/pklnx/archivum/internal/store/db"
@@ -245,31 +246,36 @@ func (s *Store) AttachmentSnippetsOf(ctx context.Context, sc Scope, query string
 	if err := s.searchTokens(ctx, &p, SearchFilter{Query: query}); err != nil {
 		return nil, err
 	}
-	var preview string
-	var found []db.AttachmentSnippetsRow
+	var page textRows
+	for _, sha := range shas {
+		page.rows = append(page.rows, listRow{SearchMessagesPageRow: db.SearchMessagesPageRow{Sha256: sha}})
+	}
 	err = s.snapshot(ctx, func(q *db.Queries) error {
 		stores, err := q.SearchStores(ctx, db.SearchStoresParams{Accounts: []int64{}, RowAccounts: p.Accounts})
 		if err != nil {
 			return err
 		}
-		text, err := (&textSearcher{q: q, p: p}).searchText(ctx)
+		t := &textSearcher{s: s, q: q, p: p, rowStores: stores.RowStores}
+		text, err := t.searchText(ctx)
 		if err != nil {
 			return err
 		}
-		if preview, err = previewQuery(text.Simple, text.German, text.English); err != nil {
+		preview, err := previewQuery(text.Simple, text.German, text.English)
+		if err != nil {
 			return err
 		}
-		found, err = attachmentSnippets(ctx, q, p, preview, stores.RowStores, shas)
-		return err
+		return t.longSnippets(ctx, preview, &page)
 	})
 	if err != nil {
 		return nil, err
 	}
-	sealed := newSealedSnippets(&preview)
-	if err := s.matchedAttachments(found, rows, sealed); err != nil {
-		return nil, err
+	for i := range rows {
+		rows[i].Snippet = page.rows[i].Snippet
+		if a, ok := page.attachments[i]; ok {
+			rows[i].MatchedAttachment = &a
+		}
 	}
-	return rows, sealed.apply(ctx, s, rows)
+	return rows, nil
 }
 
 // RequestUsageRefreshInTxForTest requests a usage snapshot in tx, as a
@@ -569,7 +575,7 @@ func (s *Store) PlainTextSearch(ctx context.Context, f SearchFilter, threads boo
 	}
 	var page textRows
 	if err := s.snapshot(ctx, func(q *db.Queries) error {
-		t := &textSearcher{q: q, p: p, sc: f.Scope, threads: threads}
+		t := &textSearcher{s: s, q: q, p: p, sc: f.Scope, threads: threads}
 		var shas []string
 		var stores []int64
 		if err := s.pool.QueryRow(ctx, `SELECT array_agg(sha256::text), array_agg(store_id) FROM messages`).Scan(&shas, &stores); err != nil {
@@ -586,7 +592,7 @@ func (s *Store) PlainTextSearch(ctx context.Context, f SearchFilter, threads boo
 	}); err != nil {
 		return nil, err
 	}
-	return s.summaries(ctx, p, page)
+	return s.summaries(p, page)
 }
 
 // SetSearchSnapshotHook calls hook between the statements of each search
@@ -669,5 +675,47 @@ func SetPreviewBudget(d time.Duration) (restore func()) {
 
 // HeadlinesForTest is headlines: the snippets of opened sealed texts.
 func (s *Store) HeadlinesForTest(ctx context.Context, preview string, texts []string) ([]string, error) {
-	return s.headlines(ctx, preview, texts)
+	return headlines(ctx, s.q, preview, texts, newPreviewTime())
+}
+
+// ReadUsedForTest is what the queries with ctx loaded so far
+// (WithReadLimit).
+func ReadUsedForTest(ctx context.Context) int { return meterOf(ctx).used }
+
+// DataLenForTest is dataLen of a text.
+func DataLenForTest(text string) int { return dataLen([]byte(text), pgtype.TextOID) }
+
+// SetMaxFolderLists changes how much the folder names of an answer may
+// load, until the returned function restores it.
+func SetMaxFolderLists(n int64) (restore func()) {
+	old := maxFolderLists
+	maxFolderLists = n
+	return func() { maxFolderLists = old }
+}
+
+// QueryForTest runs a query over the store's pool, or over a transaction
+// (depth 1) or a nested one (2), and returns the number of its rows.
+func (s *Store) QueryForTest(ctx context.Context, depth int, sql string, args ...any) (int, error) {
+	var q interface {
+		db.DBTX
+		Begin(ctx context.Context) (pgx.Tx, error)
+	} = s.pool
+	for range depth {
+		tx, err := q.Begin(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q = tx
+	}
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	return n, rows.Err()
 }

@@ -137,9 +137,14 @@ export function receiveStatus(a: Account): string {
   return a.lastReceivedAt ? t.lastReceived(relativeTime(a.lastReceivedAt)) : t.neverReceived;
 }
 
-export function messageCount(a: Pick<Account, "folders">): number {
-  return a.folders.reduce((n, f) => n + f.messages, 0);
+/** The number of an account's messages; null when its folders were too many for the answer. */
+export function messageCount(a: Pick<Account, "folders" | "foldersOmitted">): number | null {
+  return a.foldersOmitted ? null : a.folders.reduce((n, f) => n + f.messages, 0);
 }
+
+/** A count that may be unknown, as a figure and in words. */
+export const countFigure = (n: number | null) => (n === null ? "–" : formatCount(n));
+export const countWords = (n: number | null) => (n === null ? "–" : t.messageCount(n, formatCount(n)));
 
 /** A sync, an import or a fill is queued or running: some actions wait. */
 export const isBusy = (a: Account) => a.sync.state !== "idle";

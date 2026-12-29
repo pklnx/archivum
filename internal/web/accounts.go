@@ -83,7 +83,10 @@ type accountJSON struct {
 	// Always "default" for import and smtp accounts.
 	SyncInterval string       `json:"syncInterval"`
 	Folders      []folderJSON `json:"folders"`
-	Sync         syncJSON     `json:"sync"`
+	// FoldersOmitted: Folders is empty because the lists were too large for
+	// the answer.
+	FoldersOmitted bool     `json:"foldersOmitted,omitempty"`
+	Sync           syncJSON `json:"sync"`
 	// GoneMessages counts messages whose locations in this account are all
 	// gone from the server; LastReconciledAt is the latest reconcile of any
 	// of its folders.
@@ -222,6 +225,8 @@ type auditorAccountJSON struct {
 	Kind    string              `json:"kind"`
 	Removed bool                `json:"removed"`
 	Folders []auditorFolderJSON `json:"folders"`
+	// FoldersOmitted as in accountJSON.
+	FoldersOmitted bool `json:"foldersOmitted,omitempty"`
 	// Encryption is the account's content encryption (#22): the auditor's
 	// search finds only words and word beginnings in an encrypted account,
 	// and the search area says so. The search behaviour shows it anyway.
@@ -256,12 +261,14 @@ func (s *Server) handleAuditorAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := auditorAccountsResponse{Accounts: []accountJSON{}, Shared: []auditorAccountJSON{}}
+	omitted := false
 	var via []store.ViaAccount
 	for _, a := range list {
 		if _, granted := sc.Account(a.ID); !granted {
 			continue
 		}
-		j := auditorAccountJSON{Key: a.Owner + "/" + a.Name, Name: a.Name, Owner: a.Owner, Kind: string(a.Kind), Removed: a.Removed, Folders: []auditorFolderJSON{}, Encryption: a.ContentEncryption}
+		j := auditorAccountJSON{Key: a.Owner + "/" + a.Name, Name: a.Name, Owner: a.Owner, Kind: string(a.Kind), Removed: a.Removed, Folders: []auditorFolderJSON{}, FoldersOmitted: a.FoldersOmitted, Encryption: a.ContentEncryption}
+		omitted = omitted || a.FoldersOmitted
 		if j.Encryption == "" {
 			j.Encryption = store.ContentOff
 		}
@@ -282,6 +289,7 @@ func (s *Server) handleAuditorAccounts(w http.ResponseWriter, r *http.Request) {
 	if !s.audit(w, r, e) {
 		return
 	}
+	s.logOmitted(r, omitted)
 	s.writeJSON(w, http.StatusOK, out)
 }
 
@@ -392,6 +400,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	// By account ID: an account shared with the viewer may have the name of
 	// one of their own.
 	folders := make(map[int64][]folderJSON, len(counts))
+	omitted := map[int64]bool{}
 	for _, a := range counts {
 		list := make([]folderJSON, 0, len(a.Folders))
 		for _, f := range a.Folders {
@@ -409,6 +418,9 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		folders[a.ID] = list
+		if a.FoldersOmitted {
+			omitted[a.ID] = true
+		}
 	}
 	// Accounts shared with the viewer: only these fields of them reach the
 	// answer (decision 10).
@@ -419,7 +431,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		sj := sharedAccountJSON{
 			Key: a.Owner + "/" + a.Name, Name: a.Name, Owner: a.Owner, Kind: string(a.Kind), Enabled: a.Enabled, Removed: a.Removed,
-			Folders: folders[a.ID], Auth: string(a.Auth), ReconnectNeeded: a.Auth == store.AuthOAuth2 && a.OAuthRefused && !a.Removed,
+			Folders: folders[a.ID], FoldersOmitted: omitted[a.ID], Auth: string(a.Auth), ReconnectNeeded: a.Auth == store.AuthOAuth2 && a.OAuthRefused && !a.Removed,
 			Encryption: a.ContentEncryption,
 		}
 		if sj.Encryption == "" {
@@ -501,7 +513,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			Host:    a.Host, Port: a.Port, TLS: string(a.TLSMode), Username: a.Username,
 			IncludedFolders: a.IncludedFolders, ExcludedFolders: a.ExcludedFolders,
 			SyncInterval: archive.FormatOwnInterval(a.SyncInterval),
-			Folders:      folders[a.ID], Sync: syncJSON{State: "idle", Health: store.HealthOK},
+			Folders:      folders[a.ID], FoldersOmitted: omitted[a.ID], Sync: syncJSON{State: "idle", Health: store.HealthOK},
 			GoneMessages: reconciled[a.ID].Gone, LastReconciledAt: reconciled[a.ID].LastReconciledAt,
 			SharedWith: []sharedWithJSON{},
 			Auth:       string(a.Auth), ReconnectNeeded: a.IsOAuth() && a.OAuthRefusedAt != nil && a.RemovedAt == nil,
@@ -589,6 +601,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Accounts = append(out.Accounts, aj)
 	}
+	s.logOmitted(r, len(omitted) > 0)
 	s.writeJSON(w, http.StatusOK, out)
 }
 

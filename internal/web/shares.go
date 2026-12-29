@@ -151,21 +151,17 @@ func setVia(e *store.AuditEntry, via []store.ViaAccount) {
 	e.Detail(store.DetailViaAccounts, via)
 }
 
-// viaLocations records the shared accounts among a message's locations
+// viaLocations records the shared accounts among those of a message
 // (message.open): the owner sees every read of a message that is in their
 // shared account, also when the reader has it too. An account the viewer
 // reads through access by address (#128) counts like a shared one, marked
 // address.
-func viaLocations(e *store.AuditEntry, sc store.Scope, locs []store.MessageLocation) {
-	var via []store.ViaAccount
-	for _, l := range locs {
-		if l.OwnerID == sc.Viewer || slices.ContainsFunc(via, func(a store.ViaAccount) bool { return a.ID == l.AccountID }) {
-			continue
-		}
-		a, _ := sc.Account(l.AccountID)
-		via = append(via, store.ViaAccount{ID: l.AccountID, Owner: l.OwnerID, Key: l.Owner + "/" + l.Account, Address: a.ByAddress()})
+func viaLocations(e *store.AuditEntry, sc store.Scope, accounts []store.LocationAccount) {
+	ids := make([]int64, len(accounts))
+	for i, a := range accounts {
+		ids[i] = a.AccountID
 	}
-	setVia(e, via)
+	viaAccountIDs(e, sc, ids)
 }
 
 // viaAccountIDs is viaLocations from the account IDs of GetMessageAccess
@@ -299,6 +295,8 @@ type sharedAccountJSON struct {
 	Enabled bool         `json:"enabled"`
 	Removed bool         `json:"removed"`
 	Folders []folderJSON `json:"folders"`
+	// FoldersOmitted as in accountJSON.
+	FoldersOmitted bool `json:"foldersOmitted,omitempty"`
 	// Auth, Provider and ReconnectNeeded as in accountJSON.
 	Auth            string  `json:"auth"`
 	Provider        *string `json:"provider"`

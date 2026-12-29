@@ -76,6 +76,11 @@ export function prune(c: Collapsed, data: AccountsResponse): Collapsed {
   let changed = false;
   for (const [account, paths] of Object.entries(c)) {
     const a = mailAccounts(data).find((x) => x.key === account);
+    if (a?.foldersOmitted) {
+      // Not known now; what the user collapsed stays.
+      out[account] = paths;
+      continue;
+    }
     const known = new Set(a ? ["", ...nodePaths(buildFolderTree(a.folders))] : []);
     const kept = paths.filter((p) => known.has(p));
     if (kept.length !== paths.length) changed = true;

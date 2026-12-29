@@ -366,7 +366,16 @@ func TestOfflineAccountTag(t *testing.T) {
 	slash := "/"
 	full := offlineAccountJSON{ID: 1, Name: "a", Kind: "imap", Offline: true, Folders: []offlineFolderJSON{{ID: 1, Name: "f", Delimiter: &slash, UIDValidity: 1}}}
 	of := func(a offlineAccountJSON) string {
-		s, err := offlineAccountTag(a)
+		folders := a.Folders
+		a.Folders = []offlineFolderJSON{}
+		s, err := offlineAccountTag(a, func(fn func(store.OfflineFolder) error) error {
+			for _, f := range folders {
+				if err := fn(store.OfflineFolder{ID: f.ID, Name: f.Name, Delimiter: f.Delimiter, UIDValidity: f.UIDValidity}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		w.must(err)
 		return s
 	}

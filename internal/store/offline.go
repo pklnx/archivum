@@ -62,7 +62,6 @@ type OfflineAccount struct {
 	// Blocked: the customer group rules out an offline copy of it; its
 	// folders are not named then.
 	Blocked bool
-	Folders []OfflineFolder
 }
 
 // OfflineFolder is a folder of an OfflineAccount.
@@ -73,8 +72,8 @@ type OfflineFolder struct {
 	UIDValidity uint32
 }
 
-// OfflineAccounts returns a user's own accounts with their folders, the
-// blocked ones included.
+// OfflineAccounts returns a user's own accounts, the blocked ones included.
+// OfflineFolders reads their folders.
 func (s *Store) OfflineAccounts(ctx context.Context, userID int64) ([]OfflineAccount, error) {
 	var out []OfflineAccount
 	err := s.offlineSnapshot(ctx, func(q *db.Queries) error {
@@ -82,31 +81,54 @@ func (s *Store) OfflineAccounts(ctx context.Context, userID int64) ([]OfflineAcc
 		if err != nil {
 			return err
 		}
-		out, err = offlineAccounts(ctx, q, own, allowed)
-		return err
+		out = make([]OfflineAccount, 0, len(own.Accounts))
+		for _, a := range own.Accounts {
+			_, ok := allowed.Account(a.ID)
+			o := offlineAccount(a)
+			o.Blocked = !ok
+			out = append(out, o)
+		}
+		return nil
 	})
 	return out, err
 }
 
-// offlineAccounts returns the accounts of own with the folders of those in
-// allowed; the others are blocked.
-func offlineAccounts(ctx context.Context, q *db.Queries, own, allowed Scope) ([]OfflineAccount, error) {
-	rows, err := q.OfflineFolders(ctx, allowed.ids())
-	if err != nil {
-		return nil, err
+func offlineAccount(a ScopeAccount) OfflineAccount {
+	return OfflineAccount{ID: a.ID, Name: a.Name, Kind: a.Kind, Removed: a.Removed}
+}
+
+// offlineFolderPage is the number of folders read at a time. Even with the
+// longest names it stays below the first limit of a request.
+const offlineFolderPage = 1000
+
+// OfflineFolders calls fn with the folders of an own account of the user, by
+// ID; a blocked account has none here. It holds one page of them at a time,
+// and no connection while fn runs, so fn may write them to a slow client. An
+// account that is no longer the user's names no further folders.
+func (s *Store) OfflineFolders(ctx context.Context, userID int64, a OfflineAccount, fn func(OfflineFolder) error) error {
+	if a.Blocked {
+		return nil
 	}
-	folders := map[int64][]OfflineFolder{}
-	for _, f := range rows {
-		folders[f.AccountID] = append(folders[f.AccountID], OfflineFolder{
-			ID: f.ID, Name: f.Name, Delimiter: f.Delimiter, UIDValidity: uint32(f.Uidvalidity), //nolint:gosec // written from uint32
-		})
+	return offlineFolders(ctx, s.q, userID, a.ID, fn)
+}
+
+func offlineFolders(ctx context.Context, q *db.Queries, userID, accountID int64, fn func(OfflineFolder) error) error {
+	after := int64(0)
+	for {
+		rows, err := q.OfflineFolders(dropped(ctx), db.OfflineFoldersParams{AccountID: accountID, UserID: userID, After: after, RowLimit: offlineFolderPage})
+		if err != nil {
+			return err
+		}
+		for _, f := range rows {
+			after = f.ID
+			if err := fn(OfflineFolder{ID: f.ID, Name: f.Name, Delimiter: f.Delimiter, UIDValidity: uint32(f.Uidvalidity)}); err != nil { //nolint:gosec // written from uint32
+				return err
+			}
+		}
+		if len(rows) < offlineFolderPage {
+			return nil
+		}
 	}
-	out := make([]OfflineAccount, 0, len(own.Accounts))
-	for _, a := range own.Accounts {
-		_, ok := allowed.Account(a.ID)
-		out = append(out, OfflineAccount{ID: a.ID, Name: a.Name, Kind: a.Kind, Removed: a.Removed, Blocked: !ok, Folders: folders[a.ID]})
-	}
-	return out, nil
 }
 
 // offlineSnapshot runs fn in one REPEATABLE READ, read-only transaction:

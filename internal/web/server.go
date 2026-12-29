@@ -73,6 +73,8 @@ type Server struct {
 	annotationTurns sync.Map
 	// checks limits the IMAP login checks (loginCheck).
 	checks *loginChecks
+	// answers and streams limit the memory of answers (bounded).
+	answers, streams, partWalks *answerGate
 	// alertAfter failed syncs in a row make an account failing.
 	alertAfter int
 	// deviceOfflineDays is the lease of offline copies, in days.
@@ -280,6 +282,9 @@ func New(st *store.Store, blobs *blobstore.Store, log *slog.Logger, opts Options
 		annotationRate:    auth.NewRate(annotationLimit, annotationWindow).WithClock(now),
 		annotationDay:     auth.NewRate(annotationDayLimit, annotationDayWindow).WithClock(now),
 		checks:            newLoginChecks(),
+		answers:           newAnswerGate("answers", answersTotal, answersPerUser),
+		streams:           newAnswerGate("streams", streamsTotal, streamsPerUser),
+		partWalks:         newAnswerGate("part walks", partWalksTotal, partWalksPerUser),
 		offlineQueue:      newOfflineQueue(),
 		contentQueue:      newContentQueue(),
 		alertAfter:        alertAfter, deviceOfflineDays: offlineDays, trustedProxies: opts.TrustedProxies, smtpListen: opts.SMTPListen, smtpAuth: opts.SMTPAuth,
@@ -312,7 +317,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	rules := make(map[string]route)
 	for _, rt := range s.routes() {
-		mux.Handle(rt.pattern, rt.handler)
+		mux.Handle(rt.pattern, s.bounded(rt))
 		rules[rt.pattern] = route{pattern: rt.pattern, access: rt.access, auditor: rt.auditor}
 	}
 	return s.protect(s.authenticate(mux, rules))
@@ -378,7 +383,7 @@ func encodeJSON(v any) (json.RawMessage, error) {
 // a success without a body. For a request that changes something, that 500
 // comes after the change was committed.
 func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
-	body, err := encodeJSON(v)
+	body, err := encodeExact(v)
 	if err != nil {
 		s.log.Error("encode response", "err", err)
 		status, body = http.StatusInternalServerError, json.RawMessage(`{"error":"internal error"}`)
@@ -440,6 +445,10 @@ const (
 )
 
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, status int, msg string, err error) {
+	if errors.Is(err, store.ErrTooMuchData) {
+		s.failTooLarge(w, r)
+		return
+	}
 	if status >= 500 {
 		s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 	}

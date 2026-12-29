@@ -171,7 +171,9 @@ WHERE c.run_id = @run_id AND c.store_id = k.store_id AND c.message_sha256 = k.sh
 -- for the review. A message found in two folders counts in both. A period ends at 1 January in its rule's zone,
 -- which the candidate does not carry; one day after the end is in the next
 -- year in UTC for any rule zone west of UTC and up to +24 h east (#406).
-SELECT coalesce(u.name, '')::text AS owner, a.name AS account, f.name AS folder,
+-- Without by_folder the folder is empty and a message counts once per
+-- account.
+SELECT coalesce(u.name, '')::text AS owner, a.name AS account, (CASE WHEN @by_folder::boolean THEN f.name ELSE '' END)::text AS folder,
        (extract(year FROM (c.retain_until + interval '1 day') AT TIME ZONE 'UTC') - 1)::int AS year,
        count(DISTINCT c.message_sha256)::bigint AS messages,
        g.id AS group_id, g.name AS group_name
@@ -184,6 +186,19 @@ LEFT JOIN customer_groups g ON g.id = u.group_id
 WHERE c.run_id = @run_id AND c.state = 'pending'
 GROUP BY 1, 2, 3, 4, g.id, g.name
 ORDER BY 1, 2, 3, 4;
+
+-- name: ReviewCandidates :many
+-- The first row_limit candidates of a run for the review in the web UI, one
+-- row per message and in the order of DeletionCandidateDetails, without the
+-- messages' details.
+SELECT d.message_sha256::text AS sha256, max(d.size)::bigint AS size, max(d.retain_until)::timestamptz AS retain_until,
+       (CASE WHEN bool_or(d.state = 'pending') THEN 'pending'
+             WHEN bool_or(d.state = 'deleted') THEN 'deleted' ELSE min(d.state) END)::text AS state
+FROM deletion_candidates d
+WHERE d.run_id = @run_id
+GROUP BY d.message_sha256
+ORDER BY 3, d.message_sha256
+LIMIT @row_limit;
 
 -- name: DeletionCandidateDetails :many
 -- The candidates of a run with what the CLI shows in the review, one row

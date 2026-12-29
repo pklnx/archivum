@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,8 @@ func TestServeStarting(t *testing.T) {
 	t.Setenv(config.EnvEncryptionAtSetup, "off")
 	k := newTestKey(t)
 	useKeyFile(t, k)
+	t.Setenv("GOMEMLIMIT", "")
+	memoryBefore := debug.SetMemoryLimit(-1)
 	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
 	defer cancel()
 	unlock, err := openStore(t, dbURL).LockMigrations(ctx, nil)
@@ -123,10 +126,16 @@ func TestServeStarting(t *testing.T) {
 	if code, _, _ := rawGet(t, ctx, addr, "evil.example", "/healthz"); code != 403 {
 		t.Errorf("wrong host when ready: %d", code)
 	}
+	if got := debug.SetMemoryLimit(-1); got != serveMemoryLimit {
+		t.Errorf("the soft memory limit is %d MiB, want %d", got>>20, serveMemoryLimit>>20)
+	}
 
 	stop()
 	if err := <-done; err != nil {
 		t.Errorf("serve: %v\n%s", err, logs)
+	}
+	if got := debug.SetMemoryLimit(-1); got != memoryBefore {
+		t.Errorf("after serve the soft memory limit is %d, want %d", got, memoryBefore)
 	}
 	out := logs.String()
 	for _, want := range []string{`msg="listening; starting"`, `msg="secret key check recorded"`, "msg=ready"} {
@@ -135,6 +144,33 @@ func TestServeStarting(t *testing.T) {
 		}
 	}
 	noSecrets(t, "serve's log", out, dbURL, k)
+}
+
+// TestServeMemoryLimit: the web server's soft memory limit holds with the
+// default settings and less, not over GOMEMLIMIT and not where a setting
+// allows more memory than the smallest target has.
+func TestServeMemoryLimit(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(*config.Config)
+		env    string
+		want   int64
+	}{
+		"defaults":     {func(*config.Config) {}, "", serveMemoryLimit},
+		"no jobs":      {func(c *config.Config) { c.JobWorkers = 0 }, "", serveMemoryLimit},
+		"GOMEMLIMIT":   {func(*config.Config) {}, "1152MiB", -1},
+		"two jobs":     {func(c *config.Config) { c.JobWorkers = 2 }, "", -1},
+		"larger fills": {func(c *config.Config) { c.IMAP.FillMaxFolderMessages++ }, "", -1},
+		"larger lists": {func(c *config.Config) { c.IMAP.ReconcileMaxMessages++ }, "", -1},
+		"more folders": {func(c *config.Config) { c.IMAP.MaxFolders++ }, "", -1},
+	} {
+		t.Setenv("GOMEMLIMIT", c.env)
+		cfg := &config.Config{JobWorkers: config.DefaultJobWorkers, IMAP: config.IMAPLimits{
+			FillMaxFolderMessages: config.DefaultFillMaxFolderMessages, ReconcileMaxMessages: config.DefaultReconcileMaxMessages, MaxFolders: config.DefaultIMAPMaxFolders}}
+		c.change(cfg)
+		if got := memoryLimit(cfg); got != c.want {
+			t.Errorf("%s: %d, want %d", name, got, c.want)
+		}
+	}
 }
 
 // TestServeStartFailureEnds (#550): a start that fails after the sync and

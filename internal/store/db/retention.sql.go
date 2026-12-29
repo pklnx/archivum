@@ -508,7 +508,8 @@ func (q *Queries) ListLegalHolds(ctx context.Context, arg ListLegalHoldsParams) 
 
 const listRetentionAccounts = `-- name: ListRetentionAccounts :many
 SELECT a.id, a.name, a.kind, (a.removed_at IS NOT NULL)::boolean AS removed, u.name AS owner,
-       coalesce((SELECT array_agg(f.name ORDER BY f.name) FROM folders f WHERE f.account_id = a.id), '{}')::text[] AS folders,
+       (CASE WHEN a.id = ANY ($1::bigint[]) THEN '{}'
+             ELSE coalesce((SELECT array_agg(f.name ORDER BY f.name) FROM folders f WHERE f.account_id = a.id), '{}') END)::text[] AS folders,
        g.id AS group_id, g.name AS group_name
 FROM accounts a
 LEFT JOIN users u ON u.id = a.owner_id
@@ -528,9 +529,10 @@ type ListRetentionAccountsRow struct {
 }
 
 // Every account with its owner, its owner's group and its folders, for
-// choosing a rule's or a hold's account.
-func (q *Queries) ListRetentionAccounts(ctx context.Context) ([]ListRetentionAccountsRow, error) {
-	rows, err := q.db.Query(ctx, listRetentionAccounts)
+// choosing a rule's or a hold's account. The accounts of omit come without
+// their folders: together the lists can be too large for one answer.
+func (q *Queries) ListRetentionAccounts(ctx context.Context, omit []int64) ([]ListRetentionAccountsRow, error) {
+	rows, err := q.db.Query(ctx, listRetentionAccounts, omit)
 	if err != nil {
 		return nil, err
 	}
@@ -868,6 +870,40 @@ func (q *Queries) RetentionCounts(ctx context.Context) (RetentionCountsRow, erro
 	var i RetentionCountsRow
 	err := row.Scan(&i.Rules, &i.ActiveHolds)
 	return i, err
+}
+
+const retentionFolderSizes = `-- name: RetentionFolderSizes :many
+SELECT f.account_id, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + $1::int)::bigint AS size
+FROM folders f
+GROUP BY f.account_id
+ORDER BY size, f.account_id
+`
+
+type RetentionFolderSizesRow struct {
+	AccountID int64
+	Size      int64
+}
+
+// How much the folders of ListRetentionAccounts load per account, the
+// smallest list first (as FolderListSizes).
+func (q *Queries) RetentionFolderSizes(ctx context.Context, rowCost int32) ([]RetentionFolderSizesRow, error) {
+	rows, err := q.db.Query(ctx, retentionFolderSizes, rowCost)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RetentionFolderSizesRow
+	for rows.Next() {
+		var i RetentionFolderSizesRow
+		if err := rows.Scan(&i.AccountID, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const sealedHoldBatch = `-- name: SealedHoldBatch :many

@@ -529,6 +529,79 @@ func TestAnnotationAnswerTurn(t *testing.T) {
 	}
 }
 
+// TestAnnotationBounded: both routes take a turn among the large answers. A
+// write asks for it after its own place, so a refused one gives both back
+// and changes nothing, and it keeps the turn until its answer is written.
+// Counter-proofs: leave the turn out; take it after the change; give it back
+// before the answer.
+func TestAnnotationBounded(t *testing.T) {
+	w := newOfflineWorld(t)
+	w.save(w.folder(w.imapAccount("mail", w.alice).ID, "INBOX"), 1)
+	tok := w.createKey("a", []string{"annotate"}, "")
+	g := w.server.answers
+	add := annotationChangesJSON{[]annotationChangeJSON{{SHA256: annotationSHA(1), AddTags: []string{"x"}}}}
+
+	g.mu.Lock()
+	g.users[w.alice.ID] = &answerUser{waiting: waitingPerUser}
+	g.mu.Unlock()
+	for _, q := range []offlineRequest{{"GET", annotationsPath, nil}, {"POST", annotationsPath, add}} {
+		if st, body := w.call(tok, q); st != 429 || !strings.Contains(body, `"code":"answers_busy","retryAfter":5`) {
+			t.Errorf("%s without a turn: %d %s", q.method, st, body)
+		}
+	}
+	g.mu.Lock()
+	delete(g.users, w.alice.ID)
+	g.mu.Unlock()
+	if n := w.count(`SELECT count(*) FROM message_annotations`); n != 0 {
+		t.Errorf("%d entries after a refused write", n)
+	}
+
+	h := &heldAnswer{header: http.Header{}, writing: make(chan struct{}), free: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest("POST", w.srv.URL+annotationsPath, strings.NewReader(toJSON(add)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w.srv.Config.Handler.ServeHTTP(h, req)
+	}()
+	<-h.writing
+	if h.status != 200 {
+		t.Errorf("a write after it: %d", h.status)
+	}
+	checkGate(t, g, normalAnswer, w.alice.ID)
+	close(h.free)
+	<-done
+	checkGate(t, g, 0)
+}
+
+// TestAnnotationLongest: a change of 100 messages with the longest notes is
+// answered whole, although it loads more than the first limit of a read.
+// Counter-proof: run the write with that limit.
+func TestAnnotationLongest(t *testing.T) {
+	w := newOfflineWorld(t)
+	inbox := w.folder(w.imapAccount("mail", w.alice).ID, "INBOX")
+	tok := w.createKey("a", []string{"annotate"}, "")
+	note := strings.Repeat("<", store.MaxNoteBytes)
+	var tags []annotationChangeJSON
+	for n := range store.MaxAnnotationChanges {
+		w.save(inbox, n)
+		tags = append(tags, annotationChangeJSON{SHA256: annotationSHA(n), AddTags: []string{"x"}})
+	}
+	for some := range slices.Chunk(tags, 10) { // the body is limited
+		notes := make([]annotationChangeJSON, len(some))
+		for i, c := range some {
+			notes[i] = annotationChangeJSON{SHA256: c.SHA256, Note: noteOf(note, nil)}
+		}
+		w.change(tok, notes...)
+	}
+	for i, r := range w.change(tok, tags...) {
+		if r.Result != "done" || r.Current == nil || r.Current.Note == nil || *r.Current.Note != note || !slices.Equal(r.Current.Tags, []string{"x"}) {
+			t.Fatalf("change %d: %.200s", i, toJSON(r))
+		}
+	}
+	checkGate(t, w.server.answers, 0)
+}
+
 // TestAnnotationListTwice: of a list of changes named twice the last counts,
 // as with every other field. Counter-proof: keep the elements of the first.
 func TestAnnotationListTwice(t *testing.T) {

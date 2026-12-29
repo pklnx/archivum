@@ -199,6 +199,7 @@ func (w *walker) walk(fn func(part *message.Entity, index int) error) error {
 			containers++
 			_, params, _ := part.Header.ContentType()
 			body := skipPreamble(part.Body, params["boundary"])
+			part.Header = message.Header{} // not held while its parts are read
 			levels = append(levels, level{textproto.NewMultipartReader(body, params["boundary"]), raw})
 		} else {
 			if err := fn(part, leaves); err != nil {
@@ -223,6 +224,7 @@ func (w *walker) walk(fn func(part *message.Entity, index int) error) error {
 			}
 			raw = p
 			part, _ = message.New(message.Header{Header: p.Header}, p)
+			p.Header = textproto.Header{} // likewise: raw stays with a container
 		}
 	}
 }

@@ -179,6 +179,24 @@ func TestOpenAPIRoutes(t *testing.T) {
 	}
 }
 
+// TestOpenAPIBusy: every operation that waits for a turn (Server.bounded)
+// says that it can answer 429.
+func TestOpenAPIBusy(t *testing.T) {
+	paths, _ := servedSpec(t)["paths"].(map[string]any)
+	for _, rt := range (&Server{}).routes() {
+		if !rt.takesTurn() || rt.catchAll {
+			continue
+		}
+		method, path, _ := strings.Cut(rt.pattern, " ")
+		item, _ := paths[path].(map[string]any)
+		op, _ := item[strings.ToLower(method)].(map[string]any)
+		responses, _ := op["responses"].(map[string]any)
+		if _, ok := responses["429"]; !ok {
+			t.Errorf("%s: no response 429", rt.pattern)
+		}
+	}
+}
+
 func TestCompareSpec(t *testing.T) {
 	session := []any{map[string]any{"session": []any{}}}
 	param := []any{map[string]any{"name": "id", "in": "path"}}

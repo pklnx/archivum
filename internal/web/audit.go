@@ -78,7 +78,14 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request, e *store.AuditEnt
 	return true
 }
 
+// failAudit answers 503 for an entry that cannot be written. A read for the
+// entry that loads too much is no failure of the Log: it goes the way of
+// every other such read (failTooLarge).
 func (s *Server) failAudit(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrTooMuchData) {
+		s.failTooLarge(w, r)
+		return
+	}
 	s.log.Error("audit log not written; request refused", "method", r.Method, "path", r.URL.Path, "err", err)
 	s.writeJSON(w, http.StatusServiceUnavailable, apiError{Error: errAuditUnavailable})
 }
@@ -428,8 +435,13 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, auditPageJSON{Entries: []auditEntryJSON{}})
 		return
 	}
-	p.Limit = limit + 1 // one more tells whether there is a next page
-	recs, err := s.store.ListAudit(r.Context(), p)
+	var recs []store.AuditRecord
+	err = store.InPages(r.Context(), limit, func(size int) error {
+		limit, p.Limit = size, size+1 // one more tells whether there is a next page
+		var err error
+		recs, err = s.store.ListAudit(r.Context(), p)
+		return err
+	})
 	if err != nil {
 		s.failStore(w, r, err)
 		return
