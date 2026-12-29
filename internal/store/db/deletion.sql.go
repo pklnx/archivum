@@ -376,7 +376,7 @@ func (q *Queries) DeletionMarksOf(ctx context.Context, arg DeletionMarksOfParams
 }
 
 const deletionRunSummary = `-- name: DeletionRunSummary :many
-SELECT coalesce(u.name, '')::text AS owner, a.name AS account, f.name AS folder,
+SELECT coalesce(u.name, '')::text AS owner, a.name AS account, (CASE WHEN $1::boolean THEN f.name ELSE '' END)::text AS folder,
        (extract(year FROM (c.retain_until + interval '1 day') AT TIME ZONE 'UTC') - 1)::int AS year,
        count(DISTINCT c.message_sha256)::bigint AS messages,
        g.id AS group_id, g.name AS group_name
@@ -386,10 +386,15 @@ JOIN folders f ON f.id = l.folder_id
 JOIN accounts a ON a.id = f.account_id
 LEFT JOIN users u ON u.id = a.owner_id
 LEFT JOIN customer_groups g ON g.id = u.group_id
-WHERE c.run_id = $1 AND c.state = 'pending'
+WHERE c.run_id = $2 AND c.state = 'pending'
 GROUP BY 1, 2, 3, 4, g.id, g.name
 ORDER BY 1, 2, 3, 4
 `
+
+type DeletionRunSummaryParams struct {
+	ByFolder bool
+	RunID    int64
+}
 
 type DeletionRunSummaryRow struct {
 	Owner     string
@@ -406,8 +411,10 @@ type DeletionRunSummaryRow struct {
 // for the review. A message found in two folders counts in both. A period ends at 1 January in its rule's zone,
 // which the candidate does not carry; one day after the end is in the next
 // year in UTC for any rule zone west of UTC and up to +24 h east (#406).
-func (q *Queries) DeletionRunSummary(ctx context.Context, runID int64) ([]DeletionRunSummaryRow, error) {
-	rows, err := q.db.Query(ctx, deletionRunSummary, runID)
+// Without by_folder the folder is empty and a message counts once per
+// account.
+func (q *Queries) DeletionRunSummary(ctx context.Context, arg DeletionRunSummaryParams) ([]DeletionRunSummaryRow, error) {
+	rows, err := q.db.Query(ctx, deletionRunSummary, arg.ByFolder, arg.RunID)
 	if err != nil {
 		return nil, err
 	}
@@ -870,6 +877,57 @@ func (q *Queries) PendingCandidates(ctx context.Context, arg PendingCandidatesPa
 	for rows.Next() {
 		var i PendingCandidatesRow
 		if err := rows.Scan(&i.Sha256, &i.StoreID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const reviewCandidates = `-- name: ReviewCandidates :many
+SELECT d.message_sha256::text AS sha256, max(d.size)::bigint AS size, max(d.retain_until)::timestamptz AS retain_until,
+       (CASE WHEN bool_or(d.state = 'pending') THEN 'pending'
+             WHEN bool_or(d.state = 'deleted') THEN 'deleted' ELSE min(d.state) END)::text AS state
+FROM deletion_candidates d
+WHERE d.run_id = $1
+GROUP BY d.message_sha256
+ORDER BY 3, d.message_sha256
+LIMIT $2
+`
+
+type ReviewCandidatesParams struct {
+	RunID    int64
+	RowLimit int32
+}
+
+type ReviewCandidatesRow struct {
+	Sha256      string
+	Size        int64
+	RetainUntil time.Time
+	State       string
+}
+
+// The first row_limit candidates of a run for the review in the web UI, one
+// row per message and in the order of DeletionCandidateDetails, without the
+// messages' details.
+func (q *Queries) ReviewCandidates(ctx context.Context, arg ReviewCandidatesParams) ([]ReviewCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, reviewCandidates, arg.RunID, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReviewCandidatesRow
+	for rows.Next() {
+		var i ReviewCandidatesRow
+		if err := rows.Scan(
+			&i.Sha256,
+			&i.Size,
+			&i.RetainUntil,
+			&i.State,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

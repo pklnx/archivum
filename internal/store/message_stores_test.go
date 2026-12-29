@@ -364,7 +364,7 @@ func (f *copiesFixture) admin(hold int64) adminView {
 		}
 	}()
 	v := adminView{Candidates: run.Candidates, Bytes: int(run.Bytes)}
-	if v.Summary, err = f.st.DeletionRunSummary(f.ctx, run.ID); err != nil {
+	if v.Summary, _, err = f.st.DeletionRunSummary(f.ctx, run.ID); err != nil {
 		f.t.Fatal(err)
 	}
 	if v.Details, err = f.st.DeletionCandidates(f.ctx, run.ID); err != nil {

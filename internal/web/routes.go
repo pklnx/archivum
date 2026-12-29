@@ -49,6 +49,10 @@ type route struct {
 	// and writes auditor.denied. openapi.yaml marks the same routes with
 	// x-auditor.
 	auditor bool
+	// answer is what a request to the route takes from a gate before its
+	// handler runs (bounded). The zero value is right for a new route whose
+	// answer is at most a long list.
+	answer answerSize
 }
 
 // routes lists every route of the server.
@@ -60,6 +64,11 @@ func (s *Server) routes() []route {
 	au := func(pattern string, f http.HandlerFunc, a access) route {
 		rt := h(pattern, f, a)
 		rt.auditor = true
+		return rt
+	}
+	// sized is a route whose answer takes another turn than the default.
+	sized := func(rt route, a answerSize) route {
+		rt.answer = a
 		return rt
 	}
 	app := ui.Handler()
@@ -182,11 +191,13 @@ func (s *Server) routes() []route {
 		h("PUT /api/accounts/{name}/encryption", s.handleSetAccountEncryption, accessSession),
 		h("GET /api/accounts/{name}/purge", s.handlePurgePreview, accessSession),
 		h("POST /api/accounts/{name}/purge", s.handleConfirmPurge, accessSession),
-		// It logs in to the IMAP server: account setup, not reading.
-		h("GET /api/accounts/{name}/server-folders", s.handleServerFolders, accessSession),
+		// It logs in to the IMAP server: account setup, not reading. The
+		// list comes from there, so no query counts it, here and in
+		// fills/folders.
+		sized(h("GET /api/accounts/{name}/server-folders", s.handleServerFolders, accessSession), answerLarge),
 		h("POST /api/accounts/{name}/sync", s.handleSyncAccount, accessSync),
 		h("POST /api/accounts/{name}/fills", s.handleStartFill, accessSession),
-		h("POST /api/accounts/{name}/fills/folders", s.handleFillFolders, accessSession),
+		sized(h("POST /api/accounts/{name}/fills/folders", s.handleFillFolders, accessSession), answerLarge),
 		h("PATCH /api/accounts/{name}/fills/{id}", s.handleChangeFill, accessSession),
 		h("POST /api/accounts/{name}/fills/{id}/resume", s.handleResumeFill, accessSession),
 		h("POST /api/accounts/{name}/fills/{id}/cancel", s.handleCancelFill, accessSession),
@@ -214,14 +225,14 @@ func (s *Server) routes() []route {
 		h("POST "+oauthFlowFinishPath, s.handleFinishOAuthFlow, accessSession),
 
 		au("GET /api/messages", s.handleListMessages, accessRead),
-		au("GET /api/messages/{sha}", s.handleMessage, accessRead),
+		sized(au("GET /api/messages/{sha}", s.handleMessage, accessRead), answerLarge),
 		au("GET /api/messages/{sha}/conversation", s.handleConversation, accessRead),
-		au("GET /api/messages/{sha}/html", s.handleMessageHTML, accessRead),
-		au("GET /api/messages/{sha}/raw", s.handleMessageRaw, accessRead),
-		au("GET /api/messages/{sha}/parts/{n}", s.handleMessagePart, accessRead),
+		sized(au("GET /api/messages/{sha}/html", s.handleMessageHTML, accessRead), answerLarge),
+		sized(au("GET /api/messages/{sha}/raw", s.handleMessageRaw, accessRead), answerStream),
+		sized(au("GET /api/messages/{sha}/parts/{n}", s.handleMessagePart, accessRead), answerStream),
 
 		// The offline copy of a device (#245, offline.go, offline_bulk.go).
-		h("GET /api/offline/accounts", s.handleOfflineAccounts, accessOffline),
+		sized(h("GET /api/offline/accounts", s.handleOfflineAccounts, accessOffline), answerPieces),
 		h("GET /api/offline/changes", s.handleOfflineChanges, accessOffline),
 		h("GET /api/offline/accounts/{id}/locations", s.handleOfflineLocations, accessOffline),
 		h("POST /api/offline/content", s.handleOfflineContent, accessOffline),

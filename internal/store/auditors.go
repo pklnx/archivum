@@ -145,6 +145,9 @@ type AuditorGrantAccount struct {
 	ID      int64
 	Name    string
 	Folders []string
+	// FoldersOmitted: only some folders are granted, but their names are
+	// too large for one answer; Folders is empty, not nil.
+	FoldersOmitted bool
 }
 
 // actorID is the user of the pending audit entry: who acts, recorded as
@@ -666,19 +669,33 @@ func (s *Store) ActiveGrants(ctx context.Context, auditorID int64) ([]AuditorGra
 
 // OwnerGrants lists an owner's grants with their history, newest first.
 // An auditor who left the owner's group, or was removed, is not named.
-// Accounts are those the owner still owns.
+// Accounts are those the owner still owns. When the folder names are too
+// large for one answer (WithReadLimit), the largest lists are left out.
 func (s *Store) OwnerGrants(ctx context.Context, ownerID int64) ([]AuditorGrant, error) {
 	rows, err := s.q.ListOwnerGrants(ctx, ownerID)
 	if err != nil {
 		return nil, err
 	}
-	accounts, err := s.q.ListOwnerGrantAccounts(ctx, ownerID)
+	omit := []string{}
+	var accounts []db.ListOwnerGrantAccountsRow
+	read := func() (err error) {
+		accounts, err = s.q.ListOwnerGrantAccounts(ctx, db.ListOwnerGrantAccountsParams{OwnerID: ownerID, Omit: omit})
+		return err
+	}
+	if err = attempt(ctx, read); mustShorten(ctx, err) {
+		sizes, serr := s.q.OwnerGrantFolderSizes(dropped(ctx), db.OwnerGrantFolderSizesParams{OwnerID: ownerID, RowCost: folderElementCost})
+		if serr != nil {
+			return nil, serr
+		}
+		omit = tooLarge(sizes, func(r db.OwnerGrantFolderSizesRow) (string, int64) { return r.Key, r.Size })
+		err = read()
+	}
 	if err != nil {
 		return nil, err
 	}
 	byGrant := map[int64][]AuditorGrantAccount{}
 	for _, a := range accounts {
-		byGrant[a.GrantID] = append(byGrant[a.GrantID], grantAccount(a.AccountID, a.Name, a.AllFolders, a.Folders))
+		byGrant[a.GrantID] = append(byGrant[a.GrantID], grantAccount(a.GrantID, a.AccountID, a.Name, a.AllFolders, a.Folders, omit))
 	}
 	out := make([]AuditorGrant, 0, len(rows))
 	for _, r := range rows {
@@ -694,19 +711,33 @@ func (s *Store) OwnerGrants(ctx context.Context, ownerID int64) ([]AuditorGrant,
 
 // AuditorGrants lists an auditor's grants whose owner is in the auditor's
 // current group, history included, newest first. Only an active grant
-// lists its accounts (coordinator decision 31).
+// lists its accounts (coordinator decision 31). Folder names are left out as
+// in OwnerGrants.
 func (s *Store) AuditorGrants(ctx context.Context, auditorID int64) ([]AuditorGrant, error) {
 	rows, err := s.q.ListAuditorGrants(ctx, auditorID)
 	if err != nil {
 		return nil, err
 	}
-	accounts, err := s.q.ListAuditorGrantAccounts(ctx, auditorID)
+	omit := []string{}
+	var accounts []db.ListAuditorGrantAccountsRow
+	read := func() (err error) {
+		accounts, err = s.q.ListAuditorGrantAccounts(ctx, db.ListAuditorGrantAccountsParams{AuditorID: auditorID, Omit: omit})
+		return err
+	}
+	if err = attempt(ctx, read); mustShorten(ctx, err) {
+		sizes, serr := s.q.AuditorGrantFolderSizes(dropped(ctx), db.AuditorGrantFolderSizesParams{AuditorID: auditorID, RowCost: folderElementCost})
+		if serr != nil {
+			return nil, serr
+		}
+		omit = tooLarge(sizes, func(r db.AuditorGrantFolderSizesRow) (string, int64) { return r.Key, r.Size })
+		err = read()
+	}
 	if err != nil {
 		return nil, err
 	}
 	byGrant := map[int64][]AuditorGrantAccount{}
 	for _, a := range accounts {
-		byGrant[a.GrantID] = append(byGrant[a.GrantID], grantAccount(a.AccountID, a.Name, a.AllFolders, a.Folders))
+		byGrant[a.GrantID] = append(byGrant[a.GrantID], grantAccount(a.GrantID, a.AccountID, a.Name, a.AllFolders, a.Folders, omit))
 	}
 	out := make([]AuditorGrant, 0, len(rows))
 	for _, r := range rows {
@@ -721,10 +752,13 @@ func (s *Store) AuditorGrants(ctx context.Context, auditorID int64) ([]AuditorGr
 	return out, nil
 }
 
-func grantAccount(id int64, name string, all bool, folders []string) AuditorGrantAccount {
+// grantAccount is an account of a grant. omit has the keys, grant/account, of
+// the accounts whose folder names were left out.
+func grantAccount(grant, id int64, name string, all bool, folders, omit []string) AuditorGrantAccount {
 	a := AuditorGrantAccount{ID: id, Name: name}
 	if !all {
 		a.Folders = append([]string{}, folders...)
+		a.FoldersOmitted = slices.Contains(omit, fmt.Sprintf("%d/%d", grant, id))
 	}
 	return a
 }

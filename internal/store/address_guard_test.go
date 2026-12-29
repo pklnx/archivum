@@ -22,9 +22,10 @@ import (
 // where <l> is the location joined to the folder <f> in that sub-select
 // (the nearest "JOIN folders <f> ON <f>.id = <l>.folder_id" above, or the
 // fenced form of queries/text_search.sql). Exempt are ListFolderCounts,
-// which counts per folder (an address account gets no folder there;
-// AddressFolderCounts counts it), and VisibleByFolder and VisibleByPeriod,
-// which take the folders of a grant and only find candidates. Every call of
+// which counts per folder, and FolderListSizes, which measures its folders
+// (an address account gets no folder there; AddressFolderCounts counts it),
+// and VisibleByFolder and VisibleByPeriod, which take the folders of a grant
+// and only find candidates. Every call of
 // scope_address_granted is such an arm or in a query of the allow list.
 //
 // It also names the copies whose mutation no functional test can see, and
@@ -63,7 +64,7 @@ func TestScopePredicateComplete(t *testing.T) {
 			arr(style, "scope_address_keys", "text") + `, ` + arr(style, "scope_address_from", "timestamptz") + `, ` + arr(style, "scope_address_until", "timestamptz") + `\)\)`)
 	}
 	allowed := []string{"AddressFolderCounts", "VisibleByAddress"}
-	byFolder := []string{"ListFolderCounts", "VisibleByFolder", "VisibleByPeriod"}
+	byFolder := []string{"ListFolderCounts", "FolderListSizes", "VisibleByFolder", "VisibleByPeriod"}
 	unobservable := map[string]int{"copies-collapse": 0, "gone": 0, "attachment": 0, "locations": 0, "gobd": 0}
 
 	paths, err := filepath.Glob("queries/*.sql")
@@ -131,7 +132,7 @@ func TestScopePredicateComplete(t *testing.T) {
 			switch {
 			case filepath.Base(p) == "gobd.sql":
 				unobservable["gobd"]++
-			case query == "ListLocations":
+			case query == "ListLocations" || query == "LocationFacts":
 				unobservable["locations"]++
 			case query == "SearchMessagesPage" && (f == "gf" || f == "pf"):
 				unobservable["gone"]++
@@ -144,14 +145,14 @@ func TestScopePredicateComplete(t *testing.T) {
 	}
 	// The copies no functional test can observe, by kind; fewer means one
 	// is gone (or no longer recognised) and the list needs a look.
-	for kind, want := range map[string]int{"copies-collapse": 1, "gone": 4, "attachment": 1, "locations": 2, "gobd": 6} {
+	for kind, want := range map[string]int{"copies-collapse": 1, "gone": 4, "attachment": 1, "locations": 4, "gobd": 6} {
 		if unobservable[kind] != want {
 			t.Errorf("%d %s copies, want %d: update the list of copies no functional test observes", unobservable[kind], kind, want)
 		}
 	}
-	// search.sql 4, text_search.sql 26, conversations.sql 1,
+	// search.sql 7, text_search.sql 26, conversations.sql 1,
 	// attachments.sql 1, audit.sql 1, gobd.sql 6, annotations.sql 1.
-	if arms != 40 {
-		t.Errorf("%d location predicates with the address arm, want 40", arms)
+	if arms != 43 {
+		t.Errorf("%d location predicates with the address arm, want 43", arms)
 	}
 }

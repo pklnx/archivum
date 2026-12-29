@@ -583,15 +583,15 @@ const searchMessagesPage = `-- name: SearchMessagesPage :many
 SELECT m.sha256, m.size, m.subject, m.from_addr, m.sent_at, m.sort_at, m.has_attachment,
        -- A sealed row (#22) shows subject, sender and preview from
        -- sealed_meta, opened in Go; its body_text is NULL. With a query,
-       -- its snippet is made in Go from sealed_body (Headlines).
+       -- its snippet is made in Go from its sealed_body, which is long and
+       -- is read a few rows at a time (SealedBodies, Headlines).
        -- no_summary (hold matching, which reads only sha256 and sort_at;
-       -- pklnx/archivum#95) skips sealed_body, the snippet and text_match.
-       -- Its zero value false keeps them.
+       -- pklnx/archivum#95) skips the snippet and text_match. Its zero
+       -- value false keeps them.
        m.store_id, m.crypt_version, m.sealed_meta,
-       (CASE WHEN $1::text IS NOT NULL AND NOT $2::boolean AND m.crypt_version > 0 THEN m.sealed_body END)::bytea AS sealed_body,
        CASE
-           WHEN $2::boolean THEN ''
-           WHEN $1::text IS NULL THEN left(coalesce(m.body_text, ''), 240)
+           WHEN $1::boolean THEN ''
+           WHEN $2::text IS NULL THEN left(coalesce(m.body_text, ''), 240)
            ELSE '' -- TextSnippets makes it
        END::text AS snippet,
        -- The row is only in the archive: exactly the gone filter's predicate
@@ -616,12 +616,12 @@ SELECT m.sha256, m.size, m.subject, m.from_addr, m.sent_at, m.sort_at, m.has_att
        -- only one of its attachments: exactly the query arm of the filters
        -- below without its attachment part. False rows get the snippet of
        -- their matching attachment (AttachmentSnippets).
-       CASE WHEN $2::boolean THEN true ELSE
-       coalesce($1::text IS NULL
+       CASE WHEN $1::boolean THEN true ELSE
+       coalesce($2::text IS NULL
                 OR m.crypt_version = 0
-                   AND m.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                                    websearch_to_tsquery('german', $1::text) ||
-                                    websearch_to_tsquery('english', $1::text))
+                   AND m.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                                    websearch_to_tsquery('german', $2::text) ||
+                                    websearch_to_tsquery('english', $2::text))
                 OR m.crypt_version = 0 AND m.subject ILIKE $12::text
                 OR m.crypt_version = 0 AND m.from_addr ILIKE $12::text
                 OR m.crypt_version > 0
@@ -635,11 +635,11 @@ WHERE
   -- A plaintext row (crypt_version 0) is matched on its plaintext
   -- columns, a sealed row (#22) on its keyed tokens only: the empty search
   -- vector of a sealed row would match any negation.
-  ($1::text IS NULL
+  ($2::text IS NULL
    OR m.crypt_version = 0
-      AND m.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                       websearch_to_tsquery('german', $1::text) ||
-                       websearch_to_tsquery('english', $1::text))
+      AND m.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                       websearch_to_tsquery('german', $2::text) ||
+                       websearch_to_tsquery('english', $2::text))
    OR m.crypt_version = 0 AND m.subject ILIKE $12::text
    OR m.crypt_version = 0 AND m.from_addr ILIKE $12::text
    -- The query's lexemes as tokens under the row's content key
@@ -659,9 +659,9 @@ WHERE
          -- Only rows with text: an empty one would match any negation. A
          -- sealed text (#22) has text only with status ok or truncated.
          AND (ax.crypt_version = 0 AND ax.body_text IS NOT NULL
-              AND ax.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                                websearch_to_tsquery('german', $1::text) ||
-                                websearch_to_tsquery('english', $1::text))
+              AND ax.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                                websearch_to_tsquery('german', $2::text) ||
+                                websearch_to_tsquery('english', $2::text))
               OR ax.crypt_version > 0 AND ax.status IN ('ok', 'truncated')
               AND ax.tokens @@ $13::text::tsquery
               AND ax.tokens @@ ($14::text[])[array_position($15::smallint[], ax.crypt_key_id)]::tsquery)
@@ -747,8 +747,8 @@ LIMIT $35
 `
 
 type SearchMessagesPageParams struct {
-	Query                  *string
 	NoSummary              bool
+	Query                  *string
 	RowStores              []int64
 	Accounts               []int64
 	ScopeAllFolderAccounts []int64
@@ -795,7 +795,6 @@ type SearchMessagesPageRow struct {
 	StoreID       int64
 	CryptVersion  int16
 	SealedMeta    []byte
-	SealedBody    []byte
 	Snippet       string
 	Gone          bool
 	TextMatch     bool
@@ -807,8 +806,8 @@ type SearchMessagesPageRow struct {
 // gone locations are looked up per row.
 func (q *Queries) SearchMessagesPage(ctx context.Context, arg SearchMessagesPageParams) ([]SearchMessagesPageRow, error) {
 	rows, err := q.db.Query(ctx, searchMessagesPage,
-		arg.Query,
 		arg.NoSummary,
+		arg.Query,
 		arg.RowStores,
 		arg.Accounts,
 		arg.ScopeAllFolderAccounts,
@@ -861,7 +860,6 @@ func (q *Queries) SearchMessagesPage(ctx context.Context, arg SearchMessagesPage
 			&i.StoreID,
 			&i.CryptVersion,
 			&i.SealedMeta,
-			&i.SealedBody,
 			&i.Snippet,
 			&i.Gone,
 			&i.TextMatch,
@@ -980,15 +978,15 @@ const searchThreadsPage = `-- name: SearchThreadsPage :many
 SELECT m.sha256, m.size, m.subject, m.from_addr, m.sent_at, m.sort_at, m.has_attachment,
        -- A sealed row (#22) shows subject, sender and preview from
        -- sealed_meta, opened in Go; its body_text is NULL. With a query,
-       -- its snippet is made in Go from sealed_body (Headlines).
+       -- its snippet is made in Go from its sealed_body, which is long and
+       -- is read a few rows at a time (SealedBodies, Headlines).
        -- no_summary (hold matching, which reads only sha256 and sort_at;
-       -- pklnx/archivum#95) skips sealed_body, the snippet and text_match.
-       -- Its zero value false keeps them.
+       -- pklnx/archivum#95) skips the snippet and text_match. Its zero
+       -- value false keeps them.
        m.store_id, m.crypt_version, m.sealed_meta,
-       (CASE WHEN $1::text IS NOT NULL AND NOT $2::boolean AND m.crypt_version > 0 THEN m.sealed_body END)::bytea AS sealed_body,
        CASE
-           WHEN $2::boolean THEN ''
-           WHEN $1::text IS NULL THEN left(coalesce(m.body_text, ''), 240)
+           WHEN $1::boolean THEN ''
+           WHEN $2::text IS NULL THEN left(coalesce(m.body_text, ''), 240)
            ELSE '' -- TextSnippets makes it
        END::text AS snippet,
        -- The row is only in the archive: exactly the gone filter's predicate
@@ -1013,12 +1011,12 @@ SELECT m.sha256, m.size, m.subject, m.from_addr, m.sent_at, m.sort_at, m.has_att
        -- only one of its attachments: exactly the query arm of the filters
        -- below without its attachment part. False rows get the snippet of
        -- their matching attachment (AttachmentSnippets).
-       CASE WHEN $2::boolean THEN true ELSE
-       coalesce($1::text IS NULL
+       CASE WHEN $1::boolean THEN true ELSE
+       coalesce($2::text IS NULL
                 OR m.crypt_version = 0
-                   AND m.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                                    websearch_to_tsquery('german', $1::text) ||
-                                    websearch_to_tsquery('english', $1::text))
+                   AND m.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                                    websearch_to_tsquery('german', $2::text) ||
+                                    websearch_to_tsquery('english', $2::text))
                 OR m.crypt_version = 0 AND m.subject ILIKE $12::text
                 OR m.crypt_version = 0 AND m.from_addr ILIKE $12::text
                 OR m.crypt_version > 0
@@ -1033,11 +1031,11 @@ WHERE
   -- A plaintext row (crypt_version 0) is matched on its plaintext
   -- columns, a sealed row (#22) on its keyed tokens only: the empty search
   -- vector of a sealed row would match any negation.
-  ($1::text IS NULL
+  ($2::text IS NULL
    OR m.crypt_version = 0
-      AND m.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                       websearch_to_tsquery('german', $1::text) ||
-                       websearch_to_tsquery('english', $1::text))
+      AND m.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                       websearch_to_tsquery('german', $2::text) ||
+                       websearch_to_tsquery('english', $2::text))
    OR m.crypt_version = 0 AND m.subject ILIKE $12::text
    OR m.crypt_version = 0 AND m.from_addr ILIKE $12::text
    -- The query's lexemes as tokens under the row's content key
@@ -1057,9 +1055,9 @@ WHERE
          -- Only rows with text: an empty one would match any negation. A
          -- sealed text (#22) has text only with status ok or truncated.
          AND (ax.crypt_version = 0 AND ax.body_text IS NOT NULL
-              AND ax.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                                websearch_to_tsquery('german', $1::text) ||
-                                websearch_to_tsquery('english', $1::text))
+              AND ax.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                                websearch_to_tsquery('german', $2::text) ||
+                                websearch_to_tsquery('english', $2::text))
               OR ax.crypt_version > 0 AND ax.status IN ('ok', 'truncated')
               AND ax.tokens @@ $13::text::tsquery
               AND ax.tokens @@ ($14::text[])[array_position($15::smallint[], ax.crypt_key_id)]::tsquery)
@@ -1158,11 +1156,11 @@ WHERE
         -- A plaintext row (crypt_version 0) is matched on its plaintext
         -- columns, a sealed row (#22) on its keyed tokens only: the empty search
         -- vector of a sealed row would match any negation.
-        ($1::text IS NULL
+        ($2::text IS NULL
          OR n.crypt_version = 0
-            AND n.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                             websearch_to_tsquery('german', $1::text) ||
-                             websearch_to_tsquery('english', $1::text))
+            AND n.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                             websearch_to_tsquery('german', $2::text) ||
+                             websearch_to_tsquery('english', $2::text))
          OR n.crypt_version = 0 AND n.subject ILIKE $12::text
          OR n.crypt_version = 0 AND n.from_addr ILIKE $12::text
          -- The query's lexemes as tokens under the row's content key
@@ -1182,9 +1180,9 @@ WHERE
                -- Only rows with text: an empty one would match any negation. A
                -- sealed text (#22) has text only with status ok or truncated.
                AND (ax.crypt_version = 0 AND ax.body_text IS NOT NULL
-                    AND ax.search @@ (websearch_to_tsquery('simple', $1::text) ||
-                                      websearch_to_tsquery('german', $1::text) ||
-                                      websearch_to_tsquery('english', $1::text))
+                    AND ax.search @@ (websearch_to_tsquery('simple', $2::text) ||
+                                      websearch_to_tsquery('german', $2::text) ||
+                                      websearch_to_tsquery('english', $2::text))
                     OR ax.crypt_version > 0 AND ax.status IN ('ok', 'truncated')
                     AND ax.tokens @@ $13::text::tsquery
                     AND ax.tokens @@ ($14::text[])[array_position($15::smallint[], ax.crypt_key_id)]::tsquery)
@@ -1271,8 +1269,8 @@ LIMIT $36
 `
 
 type SearchThreadsPageParams struct {
-	Query                  *string
 	NoSummary              bool
+	Query                  *string
 	RowStores              []int64
 	Accounts               []int64
 	ScopeAllFolderAccounts []int64
@@ -1320,7 +1318,6 @@ type SearchThreadsPageRow struct {
 	StoreID       int64
 	CryptVersion  int16
 	SealedMeta    []byte
-	SealedBody    []byte
 	Snippet       string
 	Gone          bool
 	TextMatch     bool
@@ -1335,8 +1332,8 @@ type SearchThreadsPageRow struct {
 // fence, and only then compared with the text.
 func (q *Queries) SearchThreadsPage(ctx context.Context, arg SearchThreadsPageParams) ([]SearchThreadsPageRow, error) {
 	rows, err := q.db.Query(ctx, searchThreadsPage,
-		arg.Query,
 		arg.NoSummary,
+		arg.Query,
 		arg.RowStores,
 		arg.Accounts,
 		arg.ScopeAllFolderAccounts,
@@ -1390,7 +1387,6 @@ func (q *Queries) SearchThreadsPage(ctx context.Context, arg SearchThreadsPagePa
 			&i.StoreID,
 			&i.CryptVersion,
 			&i.SealedMeta,
-			&i.SealedBody,
 			&i.Snippet,
 			&i.Gone,
 			&i.TextMatch,

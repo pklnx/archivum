@@ -13,10 +13,19 @@ const (
 	contentBuilds  = 2        // answers built at once, one per user
 	contentHTMLMax = 24 << 20 // the largest HTML view is 20 MiB
 	// Without locations, the largest message JSON is 55 MiB, in a buffer a
-	// quarter larger; also the cap of what one build reserves.
+	// quarter larger (the buffer of a mostly plain answer can be about twice
+	// its length); also the cap of what one build reserves.
 	contentJSONMax = 72 << 20
-	contentPerUser = 88 << 20  // one contentJSONMax reservation, and 16 MiB of unread answers
-	contentTotal   = 248 << 20 // two users at their limit and one contentJSONMax
+	// The answer gate (answers.go) has set memory aside for a request before
+	// it waits here. These two are one contentJSONMax and what the gate leaves
+	// for other answers beside a largeAnswer, a quarter larger for their
+	// buffers. The gate counts the length of an answer, this queue its buffer,
+	// which can be about twice as long (mostly plain text): the two limits
+	// together bound the memory. So a request that the gate let in can still
+	// wait here for clients that leave large answers unread and have up to
+	// answerTime to read them.
+	contentPerUser = 104 << 20
+	contentTotal   = 376 << 20
 	// Loaded rows, locationJSON and sized buffer per visible location, an
 	// estimate.
 	contentJSONLocBytes = 2048
@@ -35,10 +44,11 @@ func contentHTMLNeed(size int64) int64 {
 // contentJSONNeed estimates the memory to reserve for building the message
 // JSON of a stored mail of size bytes with locations visible locations,
 // capped at contentJSONMax so a request never waits for ever. A byte becomes
-// at most 6 ("<" is \u003c), in a buffer a quarter larger, but HTMLToText can
-// hold 25 times the body while it reads a tag full of attributes. The parts
-// add some 120 bytes each however small they are. Each location adds
-// contentJSONLocBytes, an estimate too.
+// at most 6 ("<" is \u003c), and the buffer is a quarter larger than such an
+// answer, or about twice a mostly plain one. HTMLToText can hold 25 times the
+// body while it reads a tag full of attributes. The parts add some 120 bytes
+// each however small they are. Each location adds contentJSONLocBytes, an
+// estimate too.
 func contentJSONNeed(size int64, locations int) int64 {
 	size, locations = max(size, 0), max(locations, 0)
 	mail := min(28*min(size, contentJSONMax), contentJSONMax-512<<10)
@@ -113,7 +123,7 @@ func (q *contentQueue) grant() {
 		u := q.ring[i]
 		t := u.waiting[0]
 		if u.building || u.held+t.need > contentPerUser {
-			i++ // waits for its own answers
+			i++ // waits for its own build or answers
 			continue
 		}
 		if q.held+t.need > contentTotal {

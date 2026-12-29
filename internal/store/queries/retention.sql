@@ -139,14 +139,24 @@ SELECT (SELECT count(*) FROM retention_rules)::bigint AS rules,
 
 -- name: ListRetentionAccounts :many
 -- Every account with its owner, its owner's group and its folders, for
--- choosing a rule's or a hold's account.
+-- choosing a rule's or a hold's account. The accounts of omit come without
+-- their folders: together the lists can be too large for one answer.
 SELECT a.id, a.name, a.kind, (a.removed_at IS NOT NULL)::boolean AS removed, u.name AS owner,
-       coalesce((SELECT array_agg(f.name ORDER BY f.name) FROM folders f WHERE f.account_id = a.id), '{}')::text[] AS folders,
+       (CASE WHEN a.id = ANY (@omit::bigint[]) THEN '{}'
+             ELSE coalesce((SELECT array_agg(f.name ORDER BY f.name) FROM folders f WHERE f.account_id = a.id), '{}') END)::text[] AS folders,
        g.id AS group_id, g.name AS group_name
 FROM accounts a
 LEFT JOIN users u ON u.id = a.owner_id
 LEFT JOIN customer_groups g ON g.id = u.group_id
 ORDER BY u.name NULLS FIRST, a.name;
+
+-- name: RetentionFolderSizes :many
+-- How much the folders of ListRetentionAccounts load per account, the
+-- smallest list first (as FolderListSizes).
+SELECT f.account_id, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + @row_cost::int)::bigint AS size
+FROM folders f
+GROUP BY f.account_id
+ORDER BY size, f.account_id;
 
 -- name: LegalHoldScope :one
 -- Whom a hold names, which decides the class of its audit entries (#470).

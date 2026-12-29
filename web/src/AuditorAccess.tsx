@@ -72,7 +72,11 @@ export function grantError(err: unknown): string {
 /** The accounts of a grant in words: "info (all folders)", "team: INBOX, Sent". */
 export function accountsText(g: Grant): string {
   const a = auditorText();
-  return g.accounts.map((x) => (x.folders === null ? `${x.name} (${a.allFolders})` : `${x.name}: ${x.folders.join(", ")}`)).join("; ");
+  const text = (x: Grant["accounts"][number]) => {
+    if (x.foldersOmitted) return a.selectedFolders(x.name);
+    return x.folders === null ? `${x.name} (${a.allFolders})` : `${x.name}: ${x.folders.join(", ")}`;
+  };
+  return g.accounts.map(text).join("; ");
 }
 
 /** The message period in words: "1/1/2021 – 12/31/2023", or all dates. */
@@ -509,8 +513,10 @@ function GrantModal({
                       id={`${id}-all-${x.name}`}
                       labelText={a.allFoldersLater}
                       checked={choice === null}
+                      disabled={x.foldersOmitted}
                       onChange={(_, { checked }) => setChosen((c) => ({ ...c, [x.name]: checked ? null : [] }))}
                     />
+                    {x.foldersOmitted && <p className="cds--form__helper-text">{t.tooManyFoldersToChoose}</p>}
                     {choice !== null && (
                       <fieldset className="checkbox-list">
                         <legend className="cds--visually-hidden">{a.folders(x.name)}</legend>

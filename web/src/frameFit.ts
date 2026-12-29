@@ -3,6 +3,8 @@
 // scripts: nothing runs in it, so all of this is on the parent's side. The
 // parent reads only the frame document's geometry and adds event listeners
 // and observers to it; it never reads the mail's content or writes into it.
+// An answer that is not a mail (an error, by its content type) is not shown:
+// the frame stays hidden and inert, and the caller says what happened.
 // No link in the served mail points into the app: the server renames them
 // (neutralizeHTML, #459), which holds in every engine. The link blocker and
 // the inert gate here are an extra layer where the engine runs them
@@ -37,6 +39,11 @@ export function frameDocument(frame: HTMLIFrameElement, origin = location.origin
   } catch {
     return null;
   }
+}
+
+/** Whether the frame's document is a mail: any other answer than HTML is an error. */
+function isMail(doc: Document): boolean {
+  return doc.contentType === "text/html";
 }
 
 /** The document's content height at the frame's current height. */
@@ -232,8 +239,19 @@ export interface FrameFit {
  *
  * start: the height a replaced frame had (images toggle), so the page does
  * not jump until the new one is measured.
+ *
+ * refused: called when the frame has loaded an answer that is not HTML, with
+ * its document. The server sends every mail as text/html and every error as
+ * something else. The frame is hidden as soon as that document is there, so
+ * the raw answer does not flash up before its load.
  */
-export function attachFrameFit(frame: HTMLIFrameElement, box: HTMLElement, start = "", origin = location.origin): FrameFit {
+export function attachFrameFit(
+  frame: HTMLIFrameElement,
+  box: HTMLElement,
+  start = "",
+  origin = location.origin,
+  refused: (answer: Document) => void = () => {},
+): FrameFit {
   // The attribute, not the inert property: the attribute is what the browser
   // acts on, whatever the DOM implementation's IDL support.
   frame.setAttribute("inert", "");
@@ -304,6 +322,13 @@ export function attachFrameFit(frame: HTMLIFrameElement, box: HTMLElement, start
       return;
     }
     left = null;
+    if (!isMail(doc)) {
+      // Its load, or the next document's, calls install again.
+      frame.setAttribute("inert", "");
+      frame.style.setProperty("visibility", "hidden");
+      return;
+    }
+    frame.style.removeProperty("visibility");
     // ResizeObserver of the parent: the frame runs no script.
     const observer = new ResizeObserver(() => request(true));
     content = observer;
@@ -354,7 +379,9 @@ export function attachFrameFit(frame: HTMLIFrameElement, box: HTMLElement, start
   const onLoad = () => {
     loaded = true;
     install();
-    run(false);
+    const doc = frameDocument(frame, origin);
+    if (doc && !isMail(doc)) refused(doc);
+    else run(false);
   };
   frame.addEventListener("load", onLoad);
   // Width changes only: the frame's own height changes with every fit.

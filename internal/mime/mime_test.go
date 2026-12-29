@@ -12,6 +12,7 @@ func crlf(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
 
 var alternative = crlf(`From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.com>
 To: a@example.com, "B, C" <b@example.com>
+Cc: c@example.com
 Subject: =?UTF-8?Q?Rechnung_f=C3=BCr_Oktober?=
 Date: Mon, 5 Oct 2026 10:00:00 +0200
 MIME-Version: 1.0
@@ -39,6 +40,9 @@ func TestParseAlternative(t *testing.T) {
 	}
 	if !strings.HasPrefix(m.To, "a@example.com, ") || !strings.Contains(m.To, "b@example.com") {
 		t.Errorf("To = %q", m.To)
+	}
+	if m.Cc != "c@example.com" || m.Date != "Mon, 5 Oct 2026 10:00:00 +0200" {
+		t.Errorf("Cc = %q, Date = %q", m.Cc, m.Date)
 	}
 	if m.Text != "Hallo, anbei die Rechnung für Oktober." {
 		t.Errorf("Text = %q", m.Text)

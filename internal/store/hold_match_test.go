@@ -109,14 +109,15 @@ func (f *holdFixture) held(t *testing.T, id int64) []string {
 }
 
 // TestSearchNoSummaryPlan: with no_summary the plan of SearchMessagesPage
-// computes no text_match (the @@ of its query arm), fetches no sealed_body
-// and, for a hold without a text, no beginning of the body (left); without
-// it, it does all three, which is the control that the check sees them. Only the Output lines count: the
-// Filter lines keep their @@, and the fence around the row names every
-// column of it without reading one. Counter-proofs: drop the no_summary branch
-// of the snippet CASE, the text_match guard, or "AND NOT no_summary" in
-// sealed_body (queries/text_search.sql, then make generate): each puts
-// left, @@ or sealed_body back into the true plan's Output.
+// computes no text_match (the @@ of its query arm) and, for a hold without a
+// text, no beginning of the body (left); without it, it does both, which is
+// the control that the check sees them. sealed_body is in neither: the long
+// texts of a page are read in steps (SealedBodies). Only the Output lines
+// count: the Filter lines keep their @@, and the fence around the row names
+// every column of it without reading one. Counter-proofs: drop the
+// no_summary branch of the snippet CASE or the text_match guard, or add
+// m.sealed_body to the columns (queries/text_search.sql, then make
+// generate): each puts left, @@ or sealed_body into the plan's Output.
 func TestSearchNoSummaryPlan(t *testing.T) {
 	f := newHoldFixture(t)
 	conn := connect(t, f.url)
@@ -151,12 +152,17 @@ func TestSearchNoSummaryPlan(t *testing.T) {
 	for _, c := range []struct {
 		term           string
 		query, pattern *string
-	}{{"@@", &query, &pattern}, {"sealed_body", &query, &pattern}, {`"left"(`, nil, nil}} {
+	}{{"@@", &query, &pattern}, {`"left"(`, nil, nil}} {
 		if with := output(false, c.query, c.pattern); !strings.Contains(with, c.term) {
 			t.Errorf("without no_summary, the Output lines lack %q:\n%s", c.term, with)
 		}
 		if without := output(true, c.query, c.pattern); strings.Contains(without, c.term) {
 			t.Errorf("with no_summary, the Output lines contain %q:\n%s", c.term, without)
+		}
+	}
+	for _, noSummary := range []bool{false, true} {
+		if out := output(noSummary, &query, &pattern); strings.Contains(out, "sealed_body") {
+			t.Errorf("no_summary %v: the page reads sealed_body:\n%s", noSummary, out)
 		}
 	}
 }
@@ -169,7 +175,7 @@ func TestSearchNoSummaryPlan(t *testing.T) {
 // noSummary) sends AttachmentSnippets for B, whose text_match is false.
 // The Headlines check is a guard only: this plaintext fixture has no
 // sealed row that could send it. Every SearchMessagesPage the hold sends
-// carries no_summary = true (its second argument, $2): counter-proofs,
+// carries no_summary = true (its first argument, $1): counter-proofs,
 // drop sf.noSummary = true in matchHold, or NoSummary: f.noSummary in
 // searchParams, and the hold's statements carry false.
 func TestHoldMatchSendsNoSnippetQueries(t *testing.T) {
@@ -195,8 +201,8 @@ func TestHoldMatchSendsNoSnippetQueries(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		sent = append(sent, sql)
-		if strings.Contains(sql, "-- name: SearchMessagesPage ") && len(args) > 1 {
-			noSummary = append(noSummary, args[1])
+		if strings.Contains(sql, "-- name: SearchMessagesPage ") && len(args) > 0 {
+			noSummary = append(noSummary, args[0])
 		}
 	}))
 	if err != nil {

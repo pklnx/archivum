@@ -212,11 +212,11 @@ func TestContentQueueRules(t *testing.T) {
 	})
 }
 
-// TestContentQueueUnreadAndLimits checks the per-user (88 MiB) and total
-// (248 MiB) budgets, including opening a small message or the same 10 MiB
+// TestContentQueueUnreadAndLimits checks the per-user (104 MiB) and total
+// (376 MiB) budgets, including opening a small message or the same 10 MiB
 // mail while a 13 MiB HTML view is unread, and a third user starting a build
 // capped at contentJSONMax without waiting while two slow users hold their
-// full 88 MiB limit.
+// full 104 MiB limit.
 func TestContentQueueUnreadAndLimits(t *testing.T) {
 	type heldSpec struct{ need, size int64 }
 	html := func(size, n int64) heldSpec { return heldSpec{contentHTMLNeed(size), n} }
@@ -234,12 +234,12 @@ func TestContentQueueUnreadAndLimits(t *testing.T) {
 		{"same user, 13 MiB unread, same 10 MiB mail", 1, []heldSpec{html(10<<20, 13<<20)}, 0, contentJSONNeed(10<<20, 1), false},
 		{"same user, 16 MiB unread, largest JSON", 1, []heldSpec{html(10<<20, 16<<20)}, 0, contentJSONMax, false},
 		{"same user, 20 MiB x4 unread, 50 KiB message", 1, []heldSpec{html(10<<20, 20<<20), html(10<<20, 20<<20), html(10<<20, 20<<20), html(10<<20, 20<<20)}, 0, contentJSONNeed(50<<10, 1), false},
-		{"same user, 13 MiB x2 unread, mail over 2.6 MiB", 1, []heldSpec{html(10<<20, 13<<20), html(10<<20, 13<<20)}, 0, contentJSONNeed(3<<20, 1), true},
-		{"two users at limit, third gets largest JSON", 2, []heldSpec{html(4<<20, 16<<20), js(9<<20, 72<<20)}, 9, contentJSONMax, false},
-		{"two users at limit, third builds mail in 50k locations", 2, []heldSpec{html(4<<20, 16<<20), js(9<<20, 72<<20)}, 9, contentJSONNeed(1<<10, 50_000), false},
-		{"two users at limit, third builds large mail in 20k locations", 2, []heldSpec{html(4<<20, 16<<20), js(9<<20, 72<<20)}, 9, contentJSONNeed(10<<20, 20_000), false},
+		{"same user, 13 MiB x3 unread, mail over 2.6 MiB", 1, []heldSpec{html(10<<20, 13<<20), html(10<<20, 13<<20), html(10<<20, 13<<20)}, 0, contentJSONNeed(3<<20, 1), true},
+		{"two users at limit, third gets largest JSON", 2, []heldSpec{html(4<<20, 32<<20), js(9<<20, 72<<20)}, 9, contentJSONMax, false},
+		{"two users at limit, third builds mail in 50k locations", 2, []heldSpec{html(4<<20, 32<<20), js(9<<20, 72<<20)}, 9, contentJSONNeed(1<<10, 50_000), false},
+		{"two users at limit, third builds large mail in 20k locations", 2, []heldSpec{html(4<<20, 32<<20), js(9<<20, 72<<20)}, 9, contentJSONNeed(10<<20, 20_000), false},
 		{"two users, 20 MiB x4 + 8 MiB each, third builds large mail in 50k locations", 2, []heldSpec{html(4<<20, 20<<20), html(4<<20, 20<<20), html(4<<20, 20<<20), html(4<<20, 20<<20), js(50<<10, 8<<20)}, 9, contentJSONNeed(10<<20, 50_000), false},
-		{"two users at limit, third builds largest HTML", 2, []heldSpec{html(4<<20, 16<<20), js(9<<20, 72<<20)}, 9, contentHTMLNeed(10 << 20), false},
+		{"two users at limit, third builds largest HTML", 2, []heldSpec{html(4<<20, 32<<20), js(9<<20, 72<<20)}, 9, contentHTMLNeed(10 << 20), false},
 		{"two users, 20 MiB x4 each, third gets largest JSON", 2, []heldSpec{html(4<<20, 20<<20), html(4<<20, 20<<20), html(4<<20, 20<<20), html(4<<20, 20<<20)}, 9, contentJSONMax, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -321,14 +321,14 @@ func TestContentQueueOversizedAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tr.done(140 << 20)
+			tr.done(190 << 20)
 			held = append(held, tr)
 		}
-		if q.held != 280<<20 {
-			t.Fatalf("q.held = %d, want %d", q.held, 280<<20)
+		if q.held != 380<<20 {
+			t.Fatalf("q.held = %d, want %d", q.held, 380<<20)
 		}
 
-		// A third user asking for a small HTML view must wait because 280 MiB > 248 MiB.
+		// A third user asking for a small HTML view must wait because 380 MiB > 376 MiB.
 		got := make(chan *contentTurn, 1)
 		go func() {
 			tr, err := q.enter(ctx, 9, contentHTMLNeed(1<<20))
@@ -344,14 +344,14 @@ func TestContentQueueOversizedAnswer(t *testing.T) {
 		default:
 		}
 
-		held[0].leave() // drops q.held from 280 MiB to 140 MiB
+		held[0].leave() // drops q.held from 380 MiB to 190 MiB
 		synctest.Wait()
 		select {
 		case tr := <-got:
 			tr.done(1 << 20)
 			tr.leave()
 		default:
-			t.Fatal("third user did not start once total fell to 140 MiB")
+			t.Fatal("third user did not start once total fell to 190 MiB")
 		}
 
 		held[1].leave()
@@ -371,7 +371,7 @@ func TestContentQueueNoStarvation(t *testing.T) {
 		q := newContentQueue()
 		ctx := t.Context()
 
-		// Hold 206 MiB across users 1, 2, 3 so 42 MiB remain in contentTotal (248 MiB).
+		// Hold 334 MiB across users 1, 2, 3 so 42 MiB remain in contentTotal (376 MiB).
 		h1, err := q.enter(ctx, 1, contentHTMLMax)
 		if err != nil {
 			t.Fatal(err)
@@ -381,12 +381,12 @@ func TestContentQueueNoStarvation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h2.done(88 << 20)
+		h2.done(152 << 20)
 		h3, err := q.enter(ctx, 3, contentJSONMax)
 		if err != nil {
 			t.Fatal(err)
 		}
-		h3.done(88 << 20)
+		h3.done(152 << 20)
 
 		launch := func(user, need int64) chan *contentTurn {
 			ch := make(chan *contentTurn, 1)
@@ -400,7 +400,7 @@ func TestContentQueueNoStarvation(t *testing.T) {
 			return ch
 		}
 
-		// User 4 asks for 72 MiB (lacks room in 248 MiB total, fits in 88 MiB per user).
+		// User 4 asks for 72 MiB (lacks room in 376 MiB total, fits in 104 MiB per user).
 		u4 := launch(4, contentJSONMax)
 		// Users 5 and 6 later ask for ~13 MiB HTML views (which would fit in 42 MiB).
 		u5 := launch(5, contentHTMLNeed(1<<20))
@@ -454,7 +454,7 @@ func testMessageJSONOf(raw string) messageJSON {
 		},
 		MessageID: "id@example.com",
 	}
-	return toMessageJSON(&d, m, 1, false)
+	return toMessageJSON(&d, m, store.Scope{Viewer: 1}, false)
 }
 
 // TestNeedCovers checks that contentHTMLNeed and contentJSONNeed cover the
@@ -610,7 +610,7 @@ func TestNeedCovers(t *testing.T) {
 		InReplyTo:   strings.Repeat("<", 250),
 		RetainUntil: &t0,
 	}
-	maxOut := toMessageJSON(&maxDetail, maxParsed, 1, true)
+	maxOut := toMessageJSON(&maxDetail, maxParsed, store.Scope{Viewer: 1}, true)
 	if len(maxOut.Parts) != mime.MaxParts || len(maxOut.Text) != 4<<20 || !maxOut.HasHTML || !maxOut.RemoteImagesRefused || !maxOut.Truncated {
 		t.Fatalf("max message JSON did not reach limits: parts=%d text=%d hasHTML=%v refused=%v truncated=%v",
 			len(maxOut.Parts), len(maxOut.Text), maxOut.HasHTML, maxOut.RemoteImagesRefused, maxOut.Truncated)
@@ -1185,7 +1185,7 @@ func TestContentWriteDeadline(t *testing.T) {
 				if err != nil {
 					return 0, func() { s.fail(w, r, http.StatusInternalServerError, "cannot read message", err) }
 				}
-				out := toMessageJSON(&d, m, user, false)
+				out := toMessageJSON(&d, m, store.Scope{Viewer: user}, false)
 				body, err := encodeMessageJSON(&out)
 				if err != nil {
 					return 0, func() { s.fail(w, r, http.StatusInternalServerError, "internal error", err) }
@@ -1427,6 +1427,16 @@ func TestStreamMessagePart(t *testing.T) {
 	}
 }
 
+// pastGate is a server with the routes of s, but without the answer gate, which
+// lets in one large answer per user: so several requests of a user meet in
+// the content queue.
+func pastGate(t *testing.T, s *Server) (url string) {
+	t.Helper()
+	srv := httptest.NewServer(unbounded(s))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
 func waitQueueWaiting(t *testing.T, q *contentQueue, want int) {
 	t.Helper()
 	deadline := time.Now().Add(testwait.Limit(t))
@@ -1544,16 +1554,17 @@ func seedExtraLocations(t *testing.T, dbURL string, accountID int64, folder, sha
 	return folderID
 }
 
-// TestLocationNeedAndMemory measures the memory of 20,000 shared IMAP
-// locations (loaded
-// rows, JSON structures and encoded answer), checks that contentJSONNeed
+// TestLocationNeedAndMemory measures the memory of a message in 20,000 shared
+// IMAP locations (loaded rows, JSON structures and encoded answer; the first
+// 1,000 locations are loaded), checks that contentJSONNeed
 // covers that JSON build and caps at contentJSONMax for larger counts while
 // the HTML build loads no locations, queues 100 concurrent requests to check
 // pre-queue memory and reservations, and then cancels 88 and completes 12 (6
 // JSON and 6 HTML) within contentTotal.
 func TestLocationNeedAndMemory(t *testing.T) {
-	const locCount = 20_000
+	const locCount, listed = 20_000, 1000 // of them an answer lists the first
 	w := newShareWorld(t)
+	url := pastGate(t, w.server)
 	ctx := context.Background()
 	w.user("owner", false)
 	readers := make([]string, 10)
@@ -1592,8 +1603,8 @@ func TestLocationNeedAndMemory(t *testing.T) {
 	})
 	afterDetail := liveHeapBytes()
 	retainedDetail := afterDetail - min(afterDetail, base0)
-	if len(d.Locations) != locCount {
-		t.Fatalf("loaded locations = %d, want %d", len(d.Locations), locCount)
+	if len(d.Locations) != listed || d.LocationsTotal != locCount {
+		t.Fatalf("loaded %d of %d locations, want %d of %d", len(d.Locations), d.LocationsTotal, listed, locCount)
 	}
 
 	parsed, err := w.server.parseStored(d.Store, sha)
@@ -1602,7 +1613,7 @@ func TestLocationNeedAndMemory(t *testing.T) {
 	}
 	var out messageJSON
 	jsonStructAlloc := allocatedBytes(func() {
-		out = toMessageJSON(d, parsed, sc.Viewer, false)
+		out = toMessageJSON(d, parsed, sc, false)
 	})
 	runtime.KeepAlive(d)
 	d = nil
@@ -1624,13 +1635,13 @@ func TestLocationNeedAndMemory(t *testing.T) {
 		"toMessageJSON alloc=%.2f MiB (%.0f B/loc) retained(structs+strings)=%.2f MiB (%.0f B/loc); "+
 		"encoded len=%.2f MiB (%.0f B/loc) cap=%.2f MiB (%.0f B/loc) alloc=%.2f MiB",
 		access.Size,
-		float64(detailPeak)/(1<<20), float64(detailPeak)/locCount,
-		float64(retainedDetail)/(1<<20), float64(retainedDetail)/locCount,
-		float64(detailAlloc)/(1<<20), float64(detailAlloc)/locCount,
-		float64(jsonStructAlloc)/(1<<20), float64(jsonStructAlloc)/locCount,
-		float64(retainedStruct)/(1<<20), float64(retainedStruct)/locCount,
-		float64(len(encoded))/(1<<20), float64(len(encoded))/locCount,
-		float64(cap(encoded))/(1<<20), float64(cap(encoded))/locCount,
+		float64(detailPeak)/(1<<20), float64(detailPeak)/listed,
+		float64(retainedDetail)/(1<<20), float64(retainedDetail)/listed,
+		float64(detailAlloc)/(1<<20), float64(detailAlloc)/listed,
+		float64(jsonStructAlloc)/(1<<20), float64(jsonStructAlloc)/listed,
+		float64(retainedStruct)/(1<<20), float64(retainedStruct)/listed,
+		float64(len(encoded))/(1<<20), float64(len(encoded))/listed,
+		float64(cap(encoded))/(1<<20), float64(cap(encoded))/listed,
 		float64(encodeAlloc)/(1<<20))
 	encoded = nil
 	out = messageJSON{}
@@ -1646,7 +1657,7 @@ func TestLocationNeedAndMemory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		o2 := toMessageJSON(d2, m2, sc.Viewer, false)
+		o2 := toMessageJSON(d2, m2, sc, false)
 		d2 = nil
 		b2, err := encodeMessageJSON(&o2)
 		if err != nil {
@@ -1682,8 +1693,8 @@ func TestLocationNeedAndMemory(t *testing.T) {
 	htmlNeed := contentHTMLNeed(access.Size)
 	t.Logf("20,000 shared IMAP build totals: JSON peak=%.2f MiB (%.0f B/loc) alloc=%.2f MiB (%.0f B/loc) cap=%.2f MiB need=%.2f MiB; "+
 		"HTML peak=%.2f MiB alloc=%.1f KiB htmlLen=%d need=%.2f MiB",
-		float64(fullJSONPeak)/(1<<20), float64(fullJSONPeak)/locCount,
-		float64(fullJSONAlloc)/(1<<20), float64(fullJSONAlloc)/locCount,
+		float64(fullJSONPeak)/(1<<20), float64(fullJSONPeak)/listed,
+		float64(fullJSONAlloc)/(1<<20), float64(fullJSONAlloc)/listed,
 		float64(bodyCap)/(1<<20), float64(jsonNeed)/(1<<20),
 		float64(fullHTMLPeak)/(1<<20), float64(fullHTMLAlloc)/1024,
 		htmlLen, float64(htmlNeed)/(1<<20))
@@ -1754,7 +1765,7 @@ func TestLocationNeedAndMemory(t *testing.T) {
 			if isHTML {
 				path += "/html"
 			}
-			req, _ := http.NewRequestWithContext(rctx, "GET", w.srv.URL+path, nil)
+			req, _ := http.NewRequestWithContext(rctx, "GET", url+path, nil)
 			req.AddCookie(&http.Cookie{Name: cookieName, Value: cred.cookie})
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -2067,8 +2078,9 @@ func TestContentAccessChangeWhileWaiting(t *testing.T) {
 		h1, _ := q.enter(ctx, 9703, 1<<20)
 		h2, _ := q.enter(ctx, 9704, 1<<20)
 		before := len(auditLog(t, w.st))
-		jCh := startGet(w.srv.URL, "/api/messages/"+sha, w.creds["b"].cookie)
-		hCh := startGet(w.srv.URL, "/api/messages/"+sha+"/html", w.creds["b"].cookie)
+		url := pastGate(t, w.server)
+		jCh := startGet(url, "/api/messages/"+sha, w.creds["b"].cookie)
+		hCh := startGet(url, "/api/messages/"+sha+"/html", w.creds["b"].cookie)
 		waitQueueWaiting(t, q, 2)
 
 		w.unshare("a/shared-acc", "b")
@@ -2149,8 +2161,9 @@ func TestContentAccessChangeWhileWaiting(t *testing.T) {
 		h1, _ := q.enter(ctx, 9705, 1<<20)
 		h2, _ := q.enter(ctx, 9706, 1<<20)
 		before := len(auditLog(t, w.st))
-		jCh := startGet(w.srv.URL, "/api/messages/"+sha, w.creds["alice"].cookie)
-		hCh := startGet(w.srv.URL, "/api/messages/"+sha+"/html", w.creds["alice"].cookie)
+		url := pastGate(t, w.server)
+		jCh := startGet(url, "/api/messages/"+sha, w.creds["alice"].cookie)
+		hCh := startGet(url, "/api/messages/"+sha+"/html", w.creds["alice"].cookie)
 		waitQueueWaiting(t, q, 2)
 
 		if st, raw := w.call(w.creds["o"], "DELETE", fmt.Sprintf("/api/address-access/%d", entry.ID), nil, nil); st != http.StatusNoContent {
@@ -2179,8 +2192,9 @@ func TestContentAccessChangeWhileWaiting(t *testing.T) {
 		h1, _ := q.enter(ctx, 9707, 1<<20)
 		h2, _ := q.enter(ctx, 9708, 1<<20)
 		before := len(auditLog(t, w.st))
-		jCh := startGet(w.srv.URL, "/api/messages/"+sha, w.creds["auda"].cookie)
-		hCh := startGet(w.srv.URL, "/api/messages/"+sha+"/html", w.creds["auda"].cookie)
+		url := pastGate(t, w.server)
+		jCh := startGet(url, "/api/messages/"+sha, w.creds["auda"].cookie)
+		hCh := startGet(url, "/api/messages/"+sha+"/html", w.creds["auda"].cookie)
 		waitQueueWaiting(t, q, 2)
 
 		ownerID := w.users["a"].ID
@@ -2212,8 +2226,9 @@ func TestContentAccessChangeWhileWaiting(t *testing.T) {
 
 		h1, _ := q.enter(ctx, 9709, 1<<20)
 		h2, _ := q.enter(ctx, 9710, 1<<20)
-		jCh := startGet(w.srv.URL, "/api/messages/"+sha, w.creds["a"].cookie)
-		hCh := startGet(w.srv.URL, "/api/messages/"+sha+"/html", w.creds["a"].cookie)
+		url := pastGate(t, w.server)
+		jCh := startGet(url, "/api/messages/"+sha, w.creds["a"].cookie)
+		hCh := startGet(url, "/api/messages/"+sha+"/html", w.creds["a"].cookie)
 		waitQueueWaiting(t, q, 2)
 
 		w.sql("SET session_replication_role = replica; DELETE FROM message_locations WHERE message_sha256 = '" + sha + "'; RESET session_replication_role")
@@ -2295,8 +2310,8 @@ func TestDownloadManyLocationsMemory(t *testing.T) {
 }
 
 // TestBuildCapFitsAfterTwoUsersAtLimit checks through the HTTP handlers that
-// when two users hold their full 88 MiB of unread answers (2 x 88 MiB = 176 MiB
-// of 248 MiB), a third user's message JSON and HTML builds of both a small mail
+// when two users hold their full 104 MiB of unread answers (2 x 104 MiB = 208 MiB
+// of 376 MiB), a third user's message JSON and HTML builds of both a small mail
 // in 50,000 locations and a large mail in 20,000 locations start at once
 // without waiting.
 func TestBuildCapFitsAfterTwoUsersAtLimit(t *testing.T) {
@@ -2384,7 +2399,7 @@ func TestBuildCapFitsAfterTwoUsersAtLimit(t *testing.T) {
 			if waited {
 				cancel()
 				<-done
-				t.Fatalf("%s waited in contentQueue (need=%d, held=%d) while two users held 88 MiB each",
+				t.Fatalf("%s waited in contentQueue (need=%d, held=%d) while two users held 104 MiB each",
 					tc.name, waitNeed, 2*contentPerUser)
 			}
 			if time.Now().After(deadline) {

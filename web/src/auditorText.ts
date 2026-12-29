@@ -36,6 +36,7 @@ const en = {
   colState: "State",
   colLastActivity: "Last access",
   allFolders: "all folders",
+  selectedFolders: (account: string) => `${account} (selected folders, too many to list)`,
   allDates: "All dates",
   validRange: (from: string, until: string) => `${from} – ${until}`,
   state: (s: string) =>
@@ -129,6 +130,7 @@ const de: typeof en = {
   colState: "Status",
   colLastActivity: "Letzter Zugriff",
   allFolders: "alle Ordner",
+  selectedFolders: (account) => `${account} (ausgewählte Ordner, zu viele für eine Liste)`,
   allDates: "Alle Daten",
   validRange: (from, until) => `${from} – ${until}`,
   state: (s) => ({ active: "Aktiv", scheduled: "Noch nicht begonnen", expired: "Abgelaufen", revoked: "Beendet", suspended: "Ausgesetzt" })[s] ?? s,

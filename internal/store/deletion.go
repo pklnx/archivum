@@ -373,11 +373,22 @@ type DeletionGroup struct {
 	Messages      int64
 }
 
-// DeletionRunSummary groups a run's pending candidates for the review.
-func (s *Store) DeletionRunSummary(ctx context.Context, runID int64) ([]DeletionGroup, error) {
-	rows, err := s.q.DeletionRunSummary(ctx, runID)
+// DeletionRunSummary groups a run's pending candidates for the review. With
+// too many folders for one answer (WithReadLimit) the groups are by account:
+// their Folder is empty, a message counts once per account, and byAccount is
+// true.
+func (s *Store) DeletionRunSummary(ctx context.Context, runID int64) (groups []DeletionGroup, byAccount bool, err error) {
+	var rows []db.DeletionRunSummaryRow
+	read := func() (err error) {
+		rows, err = s.q.DeletionRunSummary(ctx, db.DeletionRunSummaryParams{RunID: runID, ByFolder: !byAccount})
+		return err
+	}
+	if err = attempt(ctx, read); mustShorten(ctx, err) {
+		byAccount = true
+		err = read()
+	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make([]DeletionGroup, len(rows))
 	for i, r := range rows {
@@ -385,6 +396,28 @@ func (s *Store) DeletionRunSummary(ctx context.Context, runID int64) ([]Deletion
 			Owner: r.Owner, Account: r.Account, Folder: r.Folder, GroupID: r.GroupID, CustomerGroup: deref(r.GroupName),
 			Year: int(r.Year), Messages: r.Messages,
 		}
+	}
+	return out, byAccount, nil
+}
+
+// ReviewCandidate is a candidate as the review in the web UI lists it.
+type ReviewCandidate struct {
+	SHA256      string
+	Size        int64
+	RetainUntil time.Time
+	State       string // pending, deleted or kept
+}
+
+// ReviewCandidates lists the first limit candidates of a run in the order of
+// DeletionCandidates.
+func (s *Store) ReviewCandidates(ctx context.Context, runID int64, limit int) ([]ReviewCandidate, error) {
+	rows, err := s.q.ReviewCandidates(ctx, db.ReviewCandidatesParams{RunID: runID, RowLimit: clampInt32(limit)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ReviewCandidate, len(rows))
+	for i, r := range rows {
+		out[i] = ReviewCandidate{SHA256: r.Sha256, Size: r.Size, RetainUntil: r.RetainUntil, State: r.State}
 	}
 	return out, nil
 }

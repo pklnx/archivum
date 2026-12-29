@@ -2,8 +2,8 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { createPortal } from "react-dom";
 import { Accordion, AccordionItem, Button, IconButton, SkeletonText, Tag, Toggletip, ToggletipButton, ToggletipContent, Tooltip } from "@carbon/react";
 import { ChevronDown, ChevronUp, Document, Download, Forum, Html, Image, TextAlignLeft } from "@carbon/icons-react";
-import { getConversation, getMessage, messageURL, type Conversation, type ConversationEntry, type Location, type MessageDetail, type Part } from "./api";
-import { fileSize, locationLabel, longDate, originText, retentionDay, senderName, shortDate } from "./format";
+import { frameError, getConversation, getMessage, messageURL, type Conversation, type ConversationEntry, type Location, type MessageDetail, type Part } from "./api";
+import { fileSize, formatCount, locationLabel, longDate, originText, retentionDay, senderName, shortDate } from "./format";
 import { attachmentKind, parseMailText, splitLinks, type TextBlock } from "./mailText";
 import { useAsync } from "./useAsync";
 import { twoPane, useMediaQuery } from "./breakpoints";
@@ -88,6 +88,9 @@ function MessageSkeleton() {
 function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: string) => void; focusSubject: RefObject<boolean> }) {
   const [showHTML, setShowHTML] = useState(msg.hasHtml);
   const [images, setImages] = useState(false);
+  // Why the HTML could not be shown, "" while it can: the note in place of
+  // the frame. The other view and the remote images ask again.
+  const [htmlError, setHTMLError] = useState("");
   // A compact header (#203): the subject, From and Date (on phones a byline),
   // one action row; the rest behind "Details". Follows rotation; each field
   // is rendered once, for either layout.
@@ -115,6 +118,7 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
   // Journal mail has its envelope, filled and imported mail its origin.
   const delivery = msg.locations.filter((l) => l.envelope || l.filled);
   const html = msg.hasHtml && showHTML;
+  const framed = html && !htmlError;
   const body = useRef<HTMLDivElement>(null);
   // The frame grows with the mail (frameFit.ts). A replaced frame (images
   // toggle, text and back) starts at the last fitted height. A layout
@@ -129,12 +133,15 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
     const box = body.current;
     const frame = box?.querySelector("iframe");
     if (!box || !frame) return;
-    const fit = attachFrameFit(frame, box, fitted.current);
+    const fit = attachFrameFit(frame, box, fitted.current, location.origin, (answer) => {
+      const err = frameError(answer.body?.textContent ?? "");
+      setHTMLError(err === null ? t.viewLoadFailed : t.loadMessageFailed(err));
+    });
     return () => {
       fitted.current = fit.height();
       fit.detach();
     };
-  }, [html, images]);
+  }, [framed, images]);
 
   const recipients = (
     <>
@@ -165,6 +172,7 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
         {msg.locations.map((l) => (
           <LocationTag key={`${l.owner ?? ""}/${l.account}/${l.folder}/${l.uid}/${l.superseded}`} l={l} />
         ))}
+        {msg.locationsTotal > msg.locations.length && <span>{t.moreLocations(formatCount(msg.locationsTotal - msg.locations.length))}</span>}
       </dd>
       {msg.locations.length > 0 && (
         <>
@@ -208,6 +216,7 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
         size="sm"
         onClick={() => {
           download.current?.focus();
+          setHTMLError("");
           setImages(true);
         }}
       >
@@ -257,7 +266,16 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
             Details comes last, so its content follows it. */}
         <div className="message__actions">
           {msg.hasHtml && (
-            <IconButton kind="ghost" size={wide ? "sm" : "md"} align="bottom-start" label={showHTML ? t.showText : t.showHTML} onClick={() => setShowHTML(!showHTML)}>
+            <IconButton
+              kind="ghost"
+              size={wide ? "sm" : "md"}
+              align="bottom-start"
+              label={showHTML ? t.showText : t.showHTML}
+              onClick={() => {
+                setHTMLError("");
+                setShowHTML(!showHTML);
+              }}
+            >
               {showHTML ? <TextAlignLeft /> : <Html />}
             </IconButton>
           )}
@@ -357,7 +375,7 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
             for (inline SVG or MathML), so the button does not seem to do
             nothing. The server's CSS check can also refuse other mail; the
             message does not say so in advance, so that case has no hint. */}
-        {html && images && msg.remoteImagesRefused && (
+        {framed && images && msg.remoteImagesRefused && (
           <p role="status" className="app-text-secondary app-text-small">
             {t.remoteImagesRefused}
           </p>
@@ -375,7 +393,11 @@ function Message({ msg, open, focusSubject }: { msg: MessageDetail; open: (id: s
           }}
         />
       )}
-      {html ? (
+      {html && htmlError ? (
+        <p role="alert" className="message__note app-text-error">
+          {htmlError}
+        </p>
+      ) : html ? (
         // In dark mode the mail's own (mostly white) page sits as a sheet on
         // the dark background instead of filling the pane edge to edge.
         <div ref={body} className="message__html">

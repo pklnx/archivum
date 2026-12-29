@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -489,12 +490,13 @@ func (s *Store) searchTokens(ctx context.Context, p *db.SearchMessagesPageParams
 
 // headlines makes the snippets of a query on decrypted texts (#22) in one
 // statement, marked as the plaintext snippets are; one per text, in order.
-// query is a preview query (previewQuery).
-func (s *Store) headlines(ctx context.Context, query string, texts []string) ([]string, error) {
+// query is a preview query (previewQuery), left the time for the statement.
+func headlines(ctx context.Context, q *db.Queries, query string, texts []string, left *previewTime) ([]string, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
-	rows, err := s.q.Headlines(ctx, db.HeadlinesParams{Preview: query, Bodies: texts, BudgetMs: previewBudget.Milliseconds()})
+	defer left.spend(time.Now())
+	rows, err := q.Headlines(ctx, db.HeadlinesParams{Preview: query, Bodies: texts, BudgetMs: left.ms()})
 	if err != nil {
 		return nil, fmt.Errorf("snippets: %w", err)
 	}
@@ -546,62 +548,6 @@ func (s *Store) openAttachment(store int64, sha string, part int, sealed []byte)
 		return attachmentContent{}, fmt.Errorf("%s: %w", b, err)
 	}
 	return c, nil
-}
-
-// sealedSnippets collects the decrypted texts of a page whose snippets
-// are made in one statement (#22): the bodies of sealed rows, and the
-// texts of sealed attachments of rows that matched by an attachment only.
-// A row that matched by an attachment keeps its body as the text unless
-// attachmentSnippets finds the attachment, as a plaintext row keeps the
-// start of its body.
-type sealedSnippets struct {
-	query *string        // the preview query; nil without a search text
-	texts map[int]string // by index of the page
-}
-
-func newSealedSnippets(query *string) *sealedSnippets {
-	return &sealedSnippets{query: query, texts: map[int]string{}}
-}
-
-func (b *sealedSnippets) add(row int, text string) { b.texts[row] = text }
-
-// sealedBody adds the body of the sealed row at index row of the page,
-// when the page has a query; a plaintext row has its snippet from
-// TextSnippets.
-func (s *Store) sealedBody(b *sealedSnippets, row int, version int16, store int64, sha string, sealed []byte) error {
-	if b.query == nil || version == 0 {
-		return nil
-	}
-	body, err := s.openBody(store, sha, sealed)
-	if err != nil {
-		return err
-	}
-	b.add(row, body)
-	return nil
-}
-
-// apply sets the snippets of the collected rows.
-func (b *sealedSnippets) apply(ctx context.Context, s *Store, out []MessageSummary) error {
-	if b.query == nil || len(b.texts) == 0 {
-		return nil
-	}
-	rows := make([]int, 0, len(b.texts))
-	for row := range b.texts {
-		rows = append(rows, row)
-	}
-	slices.Sort(rows)
-	texts := make([]string, len(rows))
-	for i, row := range rows {
-		texts[i] = b.texts[row]
-	}
-	snippets, err := s.headlines(ctx, *b.query, texts)
-	if err != nil {
-		return err
-	}
-	for i, row := range rows {
-		out[row].Snippet = snippets[i]
-	}
-	return nil
 }
 
 // conversationKeys are the values a conversation is found by (#22):

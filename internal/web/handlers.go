@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"io"
 	gomime "mime"
 	"net/http"
+	"slices"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,7 +21,7 @@ import (
 	"github.com/pklnx/archivum/internal/store"
 )
 
-// maxPartSize limits the decoded size of streamed attachment downloads.
+// maxPartSize is the largest attachment to download.
 const maxPartSize = 64 << 20
 
 type statusAccount struct {
@@ -335,16 +338,18 @@ type partJSON struct {
 
 type messageJSON struct {
 	summaryJSON
-	MessageID string         `json:"messageId"`
-	InReplyTo string         `json:"inReplyTo,omitempty"`
-	To        string         `json:"to"`
-	Cc        string         `json:"cc"`
-	DateRaw   string         `json:"dateHeader"`
-	Text      string         `json:"text"`
-	HasHTML   bool           `json:"hasHtml"`
-	Truncated bool           `json:"truncated"`
-	Parts     []partJSON     `json:"parts"`
-	Locations []locationJSON `json:"locations"`
+	MessageID string     `json:"messageId"`
+	InReplyTo string     `json:"inReplyTo,omitempty"`
+	To        string     `json:"to"`
+	Cc        string     `json:"cc"`
+	DateRaw   string     `json:"dateHeader"`
+	Text      string     `json:"text"`
+	HasHTML   bool       `json:"hasHtml"`
+	Truncated bool       `json:"truncated"`
+	Parts     []partJSON `json:"parts"`
+	// Locations are the first of LocationsTotal (store.GetMessageDetail).
+	Locations      []locationJSON `json:"locations"`
+	LocationsTotal int64          `json:"locationsTotal"`
 	// RetainUntil: the latest end of the retention period over the user's
 	// locations; null when one of them is kept for ever.
 	RetainUntil *time.Time `json:"retainUntil"`
@@ -388,8 +393,8 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 			return 0, func() { s.fail(w, r, http.StatusInternalServerError, "cannot read message", err) }
 		}
 		open := s.messageEntry(r, "message.open", sha)
-		viaLocations(open, sc, d.Locations)
-		out := toMessageJSON(d, m, sc.Viewer, admin)
+		viaLocations(open, sc, d.Accounts)
+		out := toMessageJSON(d, m, sc, admin)
 		d = nil
 		body, err := encodeMessageJSON(&out)
 		if err != nil {
@@ -407,16 +412,19 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func toMessageJSON(d *store.MessageDetail, m *mime.Message, viewer int64, admin bool) messageJSON {
+func toMessageJSON(d *store.MessageDetail, m *mime.Message, sc store.Scope, admin bool) messageJSON {
 	out := messageJSON{
 		summaryJSON: toSummary(d.MessageSummary),
 		MessageID:   d.MessageID, InReplyTo: d.InReplyTo, To: m.To, Cc: m.Cc, DateRaw: m.Date,
 		Text: m.Text, HasHTML: m.HTML != "", RemoteImagesRefused: foreignContent(m.HTML) != "", Truncated: m.Truncated,
-		Parts: make([]partJSON, 0, len(m.Parts)), Locations: make([]locationJSON, 0, len(d.Locations)),
+		Parts: make([]partJSON, 0, len(m.Parts)), Locations: make([]locationJSON, 0, len(d.Locations)), LocationsTotal: d.LocationsTotal,
 		RetainUntil: d.RetainUntil,
 	}
 	if admin {
-		held := false
+		held := slices.ContainsFunc(d.Accounts, func(l store.LocationAccount) bool {
+			a, ok := sc.Account(l.AccountID)
+			return l.OnHold && ok && a.OwnerID == sc.Viewer
+		})
 		out.OnHold = &held
 	}
 	out.Thread = d.Thread
@@ -444,7 +452,7 @@ func toMessageJSON(d *store.MessageDetail, m *mime.Message, viewer int64, admin 
 		if i := l.Import; i != nil {
 			lj.Import = &locationImportJSON{ID: i.ID, Label: i.Label}
 		}
-		own := l.OwnerID == viewer
+		own := l.OwnerID == sc.Viewer
 		if !own {
 			owner := l.Owner
 			lj.Owner = &owner
@@ -452,7 +460,6 @@ func toMessageJSON(d *store.MessageDetail, m *mime.Message, viewer int64, admin 
 		if admin && own {
 			held := l.OnHold
 			lj.OnHold = &held
-			*out.OnHold = *out.OnHold || held
 		}
 		if e := l.Envelope; e != nil {
 			lj.Envelope = &envelopeJSON{MailFrom: e.MailFrom, RcptTo: e.RcptTo, ReceivedAt: e.ReceivedAt, HELO: e.HELO}
@@ -861,7 +868,35 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = f.Close() }()
-	p, err := mime.CopyPart(io.Discard, f, n, maxPartSize)
+	s.sendPart(w, r, f, n, func(p mime.Part) bool {
+		e := s.messageEntry(r, "message.part", sha)
+		viaAccountIDs(e, sc, a.AccountIDs)
+		e.Detail("index", p.Index)
+		e.Detail("content_type", p.ContentType)
+		e.Detail("inline", p.Inline)
+		return s.audit(w, r, e)
+	})
+}
+
+// sendPart answers with part n of the message f, once audit wrote its entry
+// or answered itself.
+//
+// Two passes, so that nothing is held in memory: the first finds the size
+// and every error while the answer can still say so, the second sends. The
+// first one writes nothing, so it ends with the request by itself. Up to the
+// body in the second pass the request has one of the few turns for reading
+// through a mail (partWalks): one turn for both, so that nothing waits after
+// the entry. It may wait for as long as an answer may take, because without
+// turns a request would share the processor for that time instead.
+func (s *Server) sendPart(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, n int, audit func(mime.Part) bool) {
+	turn, ok := s.takeTurn(s.partWalks, w, r, 1, answerTime)
+	if !ok {
+		return
+	}
+	leave := sync.OnceFunc(func() { s.partWalks.leave(turn) })
+	defer leave()
+	in := untilDone{r.Context(), f}
+	p, err := mime.CopyPart(io.Discard, in, n, maxPartSize)
 	if errors.Is(err, mime.ErrNoPart) {
 		s.fail(w, r, http.StatusNotFound, "no such part", nil)
 		return
@@ -874,13 +909,7 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, "cannot read part", err)
 		return
 	}
-	e := s.messageEntry(r, "message.part", sha)
-	viaAccountIDs(e, sc, a.AccountIDs)
-	a.AccountIDs = nil
-	e.Detail("index", p.Index)
-	e.Detail("content_type", p.ContentType)
-	e.Detail("inline", p.Inline)
-	if !s.audit(w, r, e) {
+	if !audit(p) {
 		return
 	}
 	name := p.Filename
@@ -899,16 +928,19 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 		h.Set("Content-Type", "application/octet-stream")
 		h.Set("Content-Disposition", disposition("attachment", name))
 	}
+	if r.Method == http.MethodHead {
+		return
+	}
 	if s.beforePartStream != nil {
 		s.beforePartStream()
 	}
 	// Safe: active types are served as octet-stream attachments (see
 	// inlineTypes) and the CSP sandboxes the response.
-	sw := partStreamWriter{w: w, left: p.Size}
-	p2, err := mime.CopyPart(&sw, f, n, p.Size)
+	sw := partStreamWriter{w: w, left: p.Size, begin: leave} // from the body on the client sets the pace
+	p2, err := mime.CopyPart(&sw, in, n, p.Size)
 	if err != nil || p2.Size != p.Size || sw.left != 0 {
-		if sw.writeErr == nil {
-			s.log.Error("stream message part", "message", sha, "part", n, "err", err)
+		if sw.writeErr == nil && r.Context().Err() == nil {
+			s.log.Error("stream message part", "message", r.PathValue("sha"), "part", n, "err", err)
 		}
 		panic(http.ErrAbortHandler)
 	}
@@ -927,6 +959,7 @@ func (s *Server) handleMessagePart(w http.ResponseWriter, r *http.Request) {
 type partStreamWriter struct {
 	w        io.Writer
 	left     int64
+	begin    func() // runs before each write
 	last     [1]byte
 	hasLast  bool
 	writeErr error
@@ -936,6 +969,7 @@ func (s *partStreamWriter) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	s.begin()
 	if int64(len(b)) > s.left {
 		return 0, errors.New("part grew in second pass")
 	}
@@ -955,6 +989,19 @@ func (s *partStreamWriter) Write(b []byte) (int, error) {
 		}
 	}
 	return len(b), nil
+}
+
+// untilDone is a Reader that ends with the context.
+type untilDone struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (u untilDone) Read(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return u.r.Read(p)
 }
 
 // parseStored parses the file of the copy in a message store: the copy

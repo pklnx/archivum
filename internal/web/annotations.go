@@ -234,6 +234,15 @@ func (s *Server) handleChangeAnnotations(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer s.annotationTurns.Delete(userID(r))
+	// The answer has up to 100 whole entries, as much as a long list, so it
+	// takes the same turn. There is no second try and no read limit: this is
+	// a write, and the limits of an entry bound it. While the request waits,
+	// nothing has changed.
+	turn, ok := s.takeTurn(s.answers, w, r, normalAnswer, answerWait)
+	if !ok {
+		return
+	}
+	defer s.answers.leave(turn)
 	results, err := s.changeAnnotations(r, body)
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(annotationAnswerTime)); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, "internal error", err)

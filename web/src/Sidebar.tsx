@@ -42,6 +42,7 @@ export function nodeIds(base: string) {
   return {
     account: (a: string) => `${base}-a${hex(a)}`,
     all: (a: string) => `${base}-a${hex(a)}-all`,
+    omitted: (a: string) => `${base}-a${hex(a)}-omitted`,
     folder: (a: string, path: string) => `${base}-a${hex(a)}-f${hex(path)}`,
   };
 }
@@ -85,7 +86,7 @@ export function FolderTree({ state, accounts, select, show, collapsed, onCollaps
   const selectedAccount = mail ? list.find((a) => a.key === state.account) : undefined;
   const selected = !selectedAccount
     ? ""
-    : state.folder
+    : state.folder && !selectedAccount.foldersOmitted
       ? ids.folder(selectedAccount.key, state.folder)
       : selectedAccount.folders.length
         ? ids.all(selectedAccount.key)
@@ -180,6 +181,7 @@ function AccountNode({ a, ids, state, mail, select, collapsed }: { a: MailAccoun
       onToggle={() => collapsed.toggle(a.key, "")}
       onSelect={() => select(a.key, "")}
     >
+      {a.foldersOmitted && <TreeNode id={ids.omitted(a.key)} aria-labelledby={`${ids.omitted(a.key)}__label`} label={<Label name={t.tooManyFolders} />} onSelect={() => select(a.key, "")} />}
       {nodes.length > 0 && [
         <TreeNode
           key="\0all"

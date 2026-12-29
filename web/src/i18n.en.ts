@@ -44,6 +44,8 @@ export const en = {
   navFolders: "Folders",
   closeFolders: "Close folders",
   allFolders: "All folders",
+  tooManyFolders: "Too many folders to show here.",
+  tooManyFoldersToChoose: "Too many folders to list. You can only choose all folders here.",
   navAccounts: "Accounts",
   auditorAccess: "Auditor access",
   mainNavigation: "Main navigation",
@@ -91,6 +93,7 @@ export const en = {
   cc: "Cc",
   date: "Date",
   foundIn: "Found in",
+  moreLocations: (n: string) => `and ${n} more`,
   renumbered: "renumbered",
   renumberedHint: "The server renumbered this folder later. The message was found here before.",
   goneFromServer: (lastSeen: string) => (lastSeen ? `no longer on the server, last seen ${lastSeen}` : "no longer on the server"),
@@ -396,6 +399,8 @@ export const en = {
   wrongLogin: "Wrong user name or password.",
   credentialsChanged: "Your password, 2FA or passkeys were changed meanwhile. Try again.",
   userLocked: "This user is locked. Ask an admin to unlock it.",
+  answersBusy: "The server is busy. Try again in a moment.",
+  answerTooLarge: "This is too large to show.",
   tooManyAttempts: (seconds: number) =>
     seconds < 60
       ? `Too many failed attempts. Try again in ${seconds} seconds.`
@@ -685,6 +690,7 @@ export const en = {
   runGroupsHead: "Owner / account / folder",
   runYear: "Period ended",
   runMessages: "Messages",
+  runByAccount: "Too many folders to list. The numbers are per account.",
   runHashes: (listed: number, total: number) => (listed < total ? `Hashes (first ${listed} of ${total})` : `Hashes (${total})`),
   runConfirmPrompt: (n: number) => `To delete, type the number of messages (${n}):`,
   runConfirm: "Delete",

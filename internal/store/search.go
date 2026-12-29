@@ -55,8 +55,8 @@ type SearchFilter struct {
 	// the plaintext pass of a legal hold, whose sealed rows the sealed
 	// pass matches (sealedHoldPass, content_holds.go).
 	plainArms bool
-	// noSummary leaves out what only a listing shows: the snippet,
-	// sealed_body and text_match (pklnx/archivum#95). Hold matching
+	// noSummary leaves out what only a listing shows: the snippet and
+	// text_match (pklnx/archivum#95). Hold matching
 	// (holdPage) reads only the hash and the sort time.
 	noSummary bool
 }
@@ -110,15 +110,14 @@ func (s *Store) SearchMessages(ctx context.Context, f SearchFilter) ([]MessageSu
 	if err != nil {
 		return nil, err
 	}
-	return s.summaries(ctx, p, page)
+	return s.summaries(p, page)
 }
 
 // summaries turns the rows of a page into list entries: it opens sealed
-// rows (#22) and adds the snippets of a query.
-func (s *Store) summaries(ctx context.Context, p db.SearchMessagesPageParams, page textRows) ([]MessageSummary, error) {
+// rows (#22). The snippets of a query are in page already (finish).
+func (s *Store) summaries(p db.SearchMessagesPageParams, page textRows) ([]MessageSummary, error) {
 	out := make([]MessageSummary, 0, len(page.rows))
-	bodies := newSealedSnippets(page.preview)
-	for _, r := range page.rows {
+	for i, r := range page.rows {
 		m := MessageSummary{
 			SHA256: r.Sha256, Size: r.Size, Subject: deref(r.Subject), From: deref(r.FromAddr),
 			SentAt: r.SentAt, SortAt: derefTime(r.SortAt), Snippet: r.Snippet, HasAttachment: r.HasAttachment, Gone: r.Gone,
@@ -126,18 +125,15 @@ func (s *Store) summaries(ctx context.Context, p db.SearchMessagesPageParams, pa
 		if r.thread != "" {
 			m.Thread, m.Count = r.thread, max(page.counts[r.thread], 1)
 		}
+		if a, ok := page.attachments[i]; ok {
+			m.MatchedAttachment = &a
+		}
 		if err := s.openSummary(&m, p.Query, r.CryptVersion, r.StoreID, r.SealedMeta); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
-		if err := s.sealedBody(bodies, len(out)-1, r.CryptVersion, r.StoreID, r.Sha256, r.SealedBody); err != nil {
-			return nil, err
-		}
 	}
-	if err := s.matchedAttachments(page.attachments, out, bodies); err != nil {
-		return nil, err
-	}
-	return out, bodies.apply(ctx, s, out)
+	return out, nil
 }
 
 // holdHit is one row of a hold's search page: what matchHold stores and
@@ -184,14 +180,14 @@ func (s *Store) SearchThreads(ctx context.Context, f SearchFilter) ([]MessageSum
 	if err != nil {
 		return nil, err
 	}
-	return s.summaries(ctx, p, page)
+	return s.summaries(p, page)
 }
 
 // threadRow is a row of a page of threads as a listRow.
 func threadRow(r db.SearchThreadsPageRow) listRow {
 	return listRow{thread: r.ThreadKey, SearchMessagesPageRow: db.SearchMessagesPageRow{
 		Sha256: r.Sha256, Size: r.Size, Subject: r.Subject, FromAddr: r.FromAddr, SentAt: r.SentAt, SortAt: r.SortAt,
-		HasAttachment: r.HasAttachment, StoreID: r.StoreID, CryptVersion: r.CryptVersion, SealedMeta: r.SealedMeta, SealedBody: r.SealedBody,
+		HasAttachment: r.HasAttachment, StoreID: r.StoreID, CryptVersion: r.CryptVersion, SealedMeta: r.SealedMeta,
 		Snippet: r.Snippet, Gone: r.Gone, TextMatch: r.TextMatch,
 	}}
 }
@@ -208,7 +204,7 @@ func threadKeys(rows []listRow) []string {
 // subject and From from its sealed_meta, and without a query the preview
 // as the snippet, which for a plaintext row is the first 240 characters
 // of its body. The snippet of a query comes from its decrypted body
-// (sealedBody). A plaintext row stays as it is.
+// (longSnippets). A plaintext row stays as it is.
 func (s *Store) openSummary(m *MessageSummary, query *string, version int16, store int64, sealed []byte) error {
 	c, err := s.rowContent(version, store, m.SHA256, sealed)
 	if err != nil || c == nil {
@@ -217,39 +213,6 @@ func (s *Store) openSummary(m *MessageSummary, query *string, version int16, sto
 	m.Subject, m.From = c.Subject, c.From
 	if query == nil {
 		m.Snippet = c.Preview
-	}
-	return nil
-}
-
-// matchedAttachments sets MatchedAttachment and the snippet of the rows
-// that matched the query by an attachment only (found). A sealed
-// attachment text (#22) is opened here, and its snippet made with the
-// bodies' (sealedSnippets).
-func (s *Store) matchedAttachments(found []db.AttachmentSnippetsRow, rows []MessageSummary, sealed *sealedSnippets) error {
-	if len(found) == 0 {
-		return nil
-	}
-	// The query's text hashes lose CHAR(64)'s padding, which only short
-	// test hashes have.
-	byHash := make(map[string]db.AttachmentSnippetsRow, len(found))
-	for _, a := range found {
-		byHash[strings.TrimRight(a.Sha256, " ")] = a
-	}
-	for i := range rows {
-		if a, ok := byHash[strings.TrimRight(rows[i].SHA256, " ")]; ok {
-			rows[i].Snippet = a.Snippet
-			rows[i].MatchedAttachment = &MatchedAttachment{Part: int(a.PartIndex), Filename: a.Filename}
-			if a.CryptVersion > 0 {
-				c, err := s.openAttachment(a.StoreID, a.Sha256, int(a.PartIndex), a.Sealed)
-				if err != nil {
-					return err
-				}
-				rows[i].MatchedAttachment.Filename = c.Filename
-				sealed.add(i, c.Text)
-			} else {
-				delete(sealed.texts, i)
-			}
-		}
 	}
 	return nil
 }
@@ -360,6 +323,12 @@ type MessageDetail struct {
 	// key.
 	InReplyTo string
 	Thread    string
+	// Accounts are the accounts of all its locations in the scope, by ID,
+	// and LocationsTotal the number of these locations.
+	Accounts       []LocationAccount
+	LocationsTotal int64
+	// Locations are the first of them, current ones first: up to
+	// maxLocations, fewer when they are large.
 	Locations []MessageLocation
 	// RetainUntil is the latest end of the retention period over the
 	// locations; nil when one of them has no rule, so the message is kept
@@ -367,6 +336,16 @@ type MessageDetail struct {
 	// users') has ended.
 	RetainUntil *time.Time
 }
+
+// LocationAccount is what the locations of a message in one account say
+// together.
+type LocationAccount struct {
+	AccountID int64
+	OnHold    bool // one of them is on legal hold
+}
+
+// maxLocations is the most locations GetMessageDetail returns.
+const maxLocations = 1000
 
 // hashLookup runs fn, the lookups of a message by its hash or of the
 // messages linked to it (ListConversation), in a read-only transaction
@@ -467,9 +446,10 @@ func (s *Store) GetMessageAccess(ctx context.Context, sc Scope, sha256 string) (
 	}, nil
 }
 
-// GetMessageDetail returns metadata and the locations of one message in
-// the scope's accounts. Messages found in none of them, or outside the
-// scope's folders or period, are ErrNotFound.
+// GetMessageDetail returns the metadata of one message in the scope's
+// accounts, what all its locations say together, and the first of them.
+// Messages found in none of the accounts, or outside the scope's folders or
+// period, are ErrNotFound.
 func (s *Store) GetMessageDetail(ctx context.Context, sc Scope, sha256 string) (*MessageDetail, error) {
 	all, folderAccounts, folders := sc.folderParams()
 	ap, err := s.addressParams(sc)
@@ -477,18 +457,30 @@ func (s *Store) GetMessageDetail(ctx context.Context, sc Scope, sha256 string) (
 		return nil, err
 	}
 	var r db.GetMessageSummaryRow
+	var facts []db.LocationFactsRow
 	var locs []db.ListLocationsRow
 	err = s.hashLookup(ctx, func(q *db.Queries) error {
 		var err error
 		if r, err = q.GetMessageSummary(ctx, summaryParams(sc, ap, sha256)); err != nil {
 			return err
 		}
-		locs, err = q.ListLocations(ctx, db.ListLocationsParams{
-			Sha256: sha256, Accounts: sc.ids(), EnvelopeAccounts: sc.envelopeIDs(),
+		facts, err = q.LocationFacts(ctx, db.LocationFactsParams{
+			Sha256: sha256, Accounts: sc.ids(),
 			ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: sc.after, ScopeBefore: sc.before,
 			ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		return InPages(ctx, maxLocations, func(size int) error {
+			var err error
+			locs, err = q.ListLocations(ctx, db.ListLocationsParams{
+				Sha256: sha256, Accounts: sc.ids(), EnvelopeAccounts: sc.envelopeIDs(), RowLimit: clampInt32(size),
+				ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: sc.after, ScopeBefore: sc.before,
+				ScopeAddressAccounts: ap.accounts, ScopeAddressKeys: ap.keys, ScopeAddressFrom: ap.from, ScopeAddressUntil: ap.until,
+			})
+			return err
+		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -514,39 +506,58 @@ func (s *Store) GetMessageDetail(ctx context.Context, sc Scope, sha256 string) (
 	if c != nil {
 		d.Subject, d.From, d.MessageID, d.InReplyTo = c.Subject, c.From, c.MessageID, c.InReplyTo
 	}
+	keptForever := false
+	for _, f := range facts {
+		d.Accounts = append(d.Accounts, LocationAccount{AccountID: f.AccountID, OnHold: f.OnHold})
+		d.LocationsTotal += f.Locations
+		keptForever = keptForever || f.KeptForever
+		if d.RetainUntil == nil || f.RetainUntil.After(*d.RetainUntil) {
+			d.RetainUntil = &f.RetainUntil
+		}
+	}
+	if keptForever {
+		d.RetainUntil = nil
+	}
 	for _, l := range locs {
-		loc := MessageLocation{
-			AccountID: l.AccountID, Account: l.Account, OwnerID: l.OwnerID, Owner: l.Owner, Folder: l.Folder, UID: l.Uid, Flags: l.Flags, InternalDate: l.InternalDate, Superseded: l.Superseded,
-			GoneAt: l.GoneAt, LastSeenAt: l.LastSeenAt, OnHold: l.OnHold, Filled: l.Filled,
-		}
-		if l.FillID != nil {
-			loc.Fill = &LocationFill{ID: *l.FillID, Username: deref(l.FillUsername), Host: deref(l.FillHost)}
-		}
-		if l.ImportID != nil {
-			loc.Import = &LocationImport{ID: *l.ImportID, Label: deref(l.ImportLabel)}
-		}
-		if !l.KeptForever {
-			until := l.RetainUntil
-			loc.RetainUntil = &until
-		}
-		if l.EnvelopeLocation != nil {
-			loc.Envelope = &Envelope{MailFrom: deref(l.MailFrom), RcptTo: l.RcptTo, ReceivedAt: derefTime(l.ReceivedAt), HELO: deref(l.Helo)}
-			if l.ClientIp != nil {
-				loc.Envelope.ClientIP = *l.ClientIp
-			}
-			// A sealed envelope (#22), bound to its location.
-			e, err := s.envelopeOf(orZero(l.EnvelopeCryptVersion), *l.EnvelopeLocation, l.EnvelopeSealed)
-			if err != nil {
-				return nil, err
-			}
-			if e != nil {
-				loc.Envelope.MailFrom, loc.Envelope.RcptTo, loc.Envelope.HELO = e.MailFrom, e.RcptTo, e.HELO
-			}
+		loc, err := s.messageLocation(l)
+		if err != nil {
+			return nil, err
 		}
 		d.Locations = append(d.Locations, loc)
 	}
-	d.RetainUntil = latestRetention(d.Locations)
 	return d, nil
+}
+
+func (s *Store) messageLocation(l db.ListLocationsRow) (MessageLocation, error) {
+	loc := MessageLocation{
+		AccountID: l.AccountID, Account: l.Account, OwnerID: l.OwnerID, Owner: l.Owner, Folder: l.Folder, UID: l.Uid, Flags: l.Flags, InternalDate: l.InternalDate, Superseded: l.Superseded,
+		GoneAt: l.GoneAt, LastSeenAt: l.LastSeenAt, OnHold: l.OnHold, Filled: l.Filled,
+	}
+	if l.FillID != nil {
+		loc.Fill = &LocationFill{ID: *l.FillID, Username: deref(l.FillUsername), Host: deref(l.FillHost)}
+	}
+	if l.ImportID != nil {
+		loc.Import = &LocationImport{ID: *l.ImportID, Label: deref(l.ImportLabel)}
+	}
+	if !l.KeptForever {
+		until := l.RetainUntil
+		loc.RetainUntil = &until
+	}
+	if l.EnvelopeLocation != nil {
+		loc.Envelope = &Envelope{MailFrom: deref(l.MailFrom), RcptTo: l.RcptTo, ReceivedAt: derefTime(l.ReceivedAt), HELO: deref(l.Helo)}
+		if l.ClientIp != nil {
+			loc.Envelope.ClientIP = *l.ClientIp
+		}
+		// A sealed envelope (#22), bound to its location.
+		e, err := s.envelopeOf(orZero(l.EnvelopeCryptVersion), *l.EnvelopeLocation, l.EnvelopeSealed)
+		if err != nil {
+			return MessageLocation{}, err
+		}
+		if e != nil {
+			loc.Envelope.MailFrom, loc.Envelope.RcptTo, loc.Envelope.HELO = e.MailFrom, e.RcptTo, e.HELO
+		}
+	}
+	return loc, nil
 }
 
 // Relation of a conversation member to the message it was listed for.
@@ -670,18 +681,42 @@ type AccountFolders struct {
 	// enabling, on or disabling.
 	ContentEncryption string
 	Folders           []FolderCount
+	// FoldersOmitted: Folders is empty because the lists of all accounts
+	// are too large for one answer.
+	FoldersOmitted bool
 }
 
 // ListAccountFolders returns the scope's accounts with their folders and
 // counts, ordered by owner name, account name and ID: only the scope's
-// folders, and with a period only its messages (#393).
+// folders, and with a period only its messages (#393). When they are too
+// large for one answer (WithReadLimit), the largest folder lists are left
+// out.
 func (s *Store) ListAccountFolders(ctx context.Context, sc Scope) ([]AccountFolders, error) {
 	all, folderAccounts, folders := sc.folderParams()
-	// Accounts read by address (#128) get no folder here (they are in
-	// neither folder list); addressFolderCounts adds their journal folder.
-	rows, err := s.q.ListFolderCounts(ctx, db.ListFolderCountsParams{
-		Accounts: sc.ids(), ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: sc.after, ScopeBefore: sc.before,
-	})
+	omit := []int64{}
+	var rows []db.ListFolderCountsRow
+	read := func() (err error) {
+		// Accounts read by address (#128) get no folder here (they are in
+		// neither folder list); addressFolderCounts adds their journal
+		// folder.
+		rows, err = s.q.ListFolderCounts(ctx, db.ListFolderCountsParams{
+			Accounts: sc.ids(), ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, ScopeAfter: sc.after, ScopeBefore: sc.before,
+		})
+		return err
+	}
+	err := attempt(ctx, read)
+	if mustShorten(ctx, err) {
+		sizes, serr := s.q.FolderListSizes(dropped(ctx), db.FolderListSizesParams{
+			Accounts: sc.ids(), ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders, RowCost: folderRowCost,
+		})
+		if serr != nil {
+			return nil, serr
+		}
+		omit = tooLarge(sizes, func(r db.FolderListSizesRow) (int64, int64) { return r.AccountID, r.Size })
+		// Without folders an account is in none of the three.
+		all, folderAccounts, folders = withoutAccounts(omit, all, folderAccounts, folders)
+		err = read()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -692,7 +727,7 @@ func (s *Store) ListAccountFolders(ctx context.Context, sc Scope) ([]AccountFold
 			out = append(out, AccountFolders{
 				ID: r.ID, Name: r.Account, OwnerID: r.OwnerID, Owner: r.Owner, Kind: AccountKind(r.Kind), Enabled: r.Enabled, Removed: r.Removed,
 				Auth: AccountAuth(r.Auth), OAuthProvider: deref(r.OauthProvider), OAuthRefused: r.OauthRefused,
-				ContentEncryption: r.ContentEncryption, Folders: []FolderCount{},
+				ContentEncryption: r.ContentEncryption, Folders: []FolderCount{}, FoldersOmitted: slices.Contains(omit, r.ID),
 			})
 		}
 		if r.Folder != nil {
@@ -707,6 +742,22 @@ func (s *Store) ListAccountFolders(ctx context.Context, sc Scope) ([]AccountFold
 		return nil, err
 	}
 	return out, nil
+}
+
+// withoutAccounts takes accounts out of the lists of Scope.folderParams.
+func withoutAccounts(accounts, all, folderAccounts, folders []int64) (_, _, _ []int64) {
+	keepAll, keepAccounts, keepFolders := []int64{}, []int64{}, []int64{}
+	for _, a := range all {
+		if !slices.Contains(accounts, a) {
+			keepAll = append(keepAll, a)
+		}
+	}
+	for i, a := range folderAccounts {
+		if !slices.Contains(accounts, a) {
+			keepAccounts, keepFolders = append(keepAccounts, a), append(keepFolders, folders[i])
+		}
+	}
+	return keepAll, keepAccounts, keepFolders
 }
 
 // IndexVersion is the version of the extraction behind IndexData. Rows
@@ -914,19 +965,4 @@ func likePattern(s string) *string {
 // escapeLike escapes LIKE wildcards so user input matches literally.
 func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
-}
-
-// latestRetention is the latest end over locations, nil if one is kept for
-// ever or there are none.
-func latestRetention(locs []MessageLocation) *time.Time {
-	var latest *time.Time
-	for _, l := range locs {
-		if l.RetainUntil == nil {
-			return nil
-		}
-		if latest == nil || l.RetainUntil.After(*latest) {
-			latest = l.RetainUntil
-		}
-	}
-	return latest
 }

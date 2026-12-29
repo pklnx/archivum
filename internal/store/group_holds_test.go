@@ -423,7 +423,7 @@ func TestRetentionListsGroups(t *testing.T) {
 	}
 
 	run := f.propose()
-	sum, err := f.st.DeletionRunSummary(f.ctx, run.ID)
+	sum, _, err := f.st.DeletionRunSummary(f.ctx, run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

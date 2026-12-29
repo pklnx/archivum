@@ -1228,7 +1228,7 @@ function RuleForm({ data, cancel, added }: { data: RetentionRules; cancel: () =>
             <SelectItem value="" text="" />
             {accountOptions(data.accounts, data.groups)}
           </Select>
-          <Select id={`${id}-folder`} labelText={t.ruleFolder} value={folder} disabled={!account} onChange={(e) => setFolder(e.target.value)}>
+          <Select id={`${id}-folder`} labelText={t.ruleFolder} value={folder} disabled={!account} helperText={account?.foldersOmitted ? t.tooManyFoldersToChoose : undefined} onChange={(e) => setFolder(e.target.value)}>
             <SelectItem value="" text={t.ruleAllFolders} />
             {account?.folders.map((f) => (
               <SelectItem key={f} value={f} text={f} />

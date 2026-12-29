@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,11 +38,8 @@ type textRows struct {
 	// counts are the matches per thread, for pages of threads.
 	counts map[string]int64
 	// attachments are the attachments of the rows that matched the query
-	// by an attachment only.
-	attachments []db.AttachmentSnippetsRow
-	// preview is the query of the snippets (previewQuery); nil without a
-	// search text and for a hold, which has none.
-	preview *string
+	// by an attachment only, by index of rows.
+	attachments map[int]MatchedAttachment
 }
 
 // listRow is a row of any of the list statements; thread is empty in a
@@ -103,7 +101,7 @@ func (s *Store) textPage(ctx context.Context, sc Scope, p db.SearchMessagesPageP
 		return out, nil
 	}
 	err := s.snapshot(ctx, func(q *db.Queries) error {
-		t := &textSearcher{q: q, p: p, sc: sc, threads: threads}
+		t := &textSearcher{s: s, q: q, p: p, sc: sc, threads: threads}
 		if err := t.prepare(ctx); err != nil {
 			return err
 		}
@@ -124,6 +122,7 @@ var searchSnapshotHook func()
 
 // textSearcher is one textPage.
 type textSearcher struct {
+	s       *Store // for the content keys; its queries go through q
 	q       *db.Queries
 	p       db.SearchMessagesPageParams
 	sc      Scope
@@ -277,7 +276,7 @@ func (t *textSearcher) byFolder(ctx context.Context) error {
 		}
 	}
 	if len(small) > 0 {
-		rows, err := t.q.FolderMessages(ctx, db.FolderMessagesParams{Folders: small, After: t.p.After, Before: t.p.Before})
+		rows, err := t.q.FolderMessages(ownCount(ctx), db.FolderMessagesParams{Folders: small, After: t.p.After, Before: t.p.Before})
 		if err != nil {
 			return err
 		}
@@ -352,7 +351,7 @@ func (t *textSearcher) readInPart(ctx context.Context) error {
 	}
 	p := t.p
 	if address {
-		rows, err := t.q.VisibleByAddress(ctx, db.VisibleByAddressParams{
+		rows, err := t.q.VisibleByAddress(ownCount(ctx), db.VisibleByAddressParams{
 			AllKeys: slices.Compact(slices.Sorted(slices.Values(p.ScopeAddressKeys))), ScopeAddressAccounts: p.ScopeAddressAccounts,
 			ScopeAddressKeys: p.ScopeAddressKeys, ScopeAddressFrom: p.ScopeAddressFrom, ScopeAddressUntil: p.ScopeAddressUntil,
 			After: p.After, Before: p.Before, RowLimit: visibleLimit(), RowStores: t.rowStores,
@@ -372,7 +371,7 @@ func (t *textSearcher) readInPart(ctx context.Context) error {
 		}
 	default:
 		folderAccounts, folders := t.foldersIn(part)
-		rows, err := t.q.VisibleByFolder(ctx, db.VisibleByFolderParams{
+		rows, err := t.q.VisibleByFolder(ownCount(ctx), db.VisibleByFolderParams{
 			ScopeFolderAccounts: folderAccounts, ScopeFolders: folders,
 			After: p.After, Before: p.Before, RowLimit: visibleLimit(), RowStores: t.rowStores,
 		})
@@ -393,6 +392,12 @@ func (t *textSearcher) readInPart(ctx context.Context) error {
 	t.sortVisible()
 	return nil
 }
+
+// ownCount is the context of a statement that reads rows into visible. Each
+// has at most visibleLimit rows, and only their keys are kept, so they count
+// on their own and not with the page: all of them together would be more than
+// a first try may load (WithReadLimit), though they take little memory.
+func ownCount(ctx context.Context) context.Context { return dropped(ctx) }
 
 // visibleLimit is how many rows a Visible... statement reads at most: one
 // more than count.
@@ -429,7 +434,7 @@ func (t *textSearcher) collectPeriod(ctx context.Context, accounts, whole []int6
 		return err
 	}
 	folderAccounts, folders := t.foldersIn(accounts)
-	rows, err := t.q.VisibleByPeriod(ctx, db.VisibleByPeriodParams{
+	rows, err := t.q.VisibleByPeriod(ownCount(ctx), db.VisibleByPeriodParams{
 		Prefixes: prefixes, WholeAccounts: whole, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders,
 		After: t.p.After, Before: t.p.Before, RowLimit: visibleLimit(), RowStores: t.rowStores,
 	})
@@ -536,6 +541,7 @@ func (t *textSearcher) run(ctx context.Context) (textRows, error) {
 // indexed accounts and of the others in one order; fewer when there are no
 // more.
 func (t *textSearcher) candidates(ctx context.Context, after *candidate, n int) ([]candidate, error) {
+	ctx = dropped(ctx)        // before the next round
 	p, limit := t.p, int32(n) //nolint:gosec // maxCandidates
 	var at *time.Time
 	var sha *string
@@ -622,7 +628,7 @@ func (t *textSearcher) page(ctx context.Context, shas []string, stores []int64, 
 // finish adds the counts of a page of threads, the attachments of the rows
 // that matched by one, and the snippets of the others. The snippets are made
 // here and not by the page statement: run repeats that one, and the time for
-// them is limited per statement (previewBudget).
+// them is limited for the whole page (previewBudget).
 func (t *textSearcher) finish(ctx context.Context, out *textRows) error {
 	p := t.p
 	if len(out.rows) == 0 {
@@ -659,66 +665,136 @@ func (t *textSearcher) finish(ctx context.Context, out *textRows) error {
 	if err != nil {
 		return fmt.Errorf("preview query: %w", err)
 	}
-	out.preview = &preview
-	var shas []string
-	for _, r := range out.rows {
-		if !r.TextMatch {
-			shas = append(shas, r.Sha256)
-		}
+	if err := t.longSnippets(ctx, preview, out); err != nil {
+		return err
 	}
-	if len(shas) > 0 {
-		if out.attachments, err = attachmentSnippets(ctx, t.q, p, preview, t.rowStores, shas); err != nil {
-			return err
-		}
-	}
-	return t.textSnippets(ctx, out)
+	return t.textSnippets(ctx, preview, out)
 }
 
-// textSnippets sets the snippets of the plaintext rows that did not match by
-// an attachment. The sealed ones get theirs in summaries.
-func (t *textSearcher) textSnippets(ctx context.Context, out *textRows) error {
-	type key struct {
-		sha   string
-		store int64
-	}
-	byAttachment := map[string]bool{}
-	for _, a := range out.attachments {
-		byAttachment[strings.TrimRight(a.Sha256, " ")] = true
-	}
-	index := map[key]int{}
-	var shas []string
-	var stores []int64
+// The snippets of a page that need a long text in Go are made a few rows at
+// a time, so that the texts of a page are never in memory together: a sealed
+// attachment text has up to 1 MiB, a sealed body up to MaxIndexText.
+const (
+	attachmentStep = 6
+	bodyStep       = 24
+)
+
+// previewTime is what is left of previewBudget for the previews of a page
+// that several statements make.
+type previewTime struct{ left time.Duration }
+
+func newPreviewTime() *previewTime { return &previewTime{previewBudget} }
+
+func (t *previewTime) ms() int64 { return max(0, t.left).Milliseconds() }
+
+func (t *previewTime) spend(start time.Time) { t.left -= time.Since(start) }
+
+// longSnippets sets the snippets of the rows that matched by an attachment
+// only, with the attachment, and of the sealed rows (#22) from their
+// decrypted body. The steps of a page share the time for previews.
+func (t *textSearcher) longSnippets(ctx context.Context, preview string, out *textRows) error {
+	out.attachments = map[int]MatchedAttachment{}
+	var attachments, bodies []int
 	for i, r := range out.rows {
-		sha := strings.TrimRight(r.Sha256, " ")
-		if r.CryptVersion > 0 || byAttachment[sha] {
-			continue
+		switch {
+		case !r.TextMatch:
+			attachments = append(attachments, i)
+		case r.CryptVersion > 0:
+			bodies = append(bodies, i)
 		}
-		index[key{sha, r.StoreID}] = i
-		shas, stores = append(shas, r.Sha256), append(stores, r.StoreID)
 	}
-	if len(shas) == 0 {
-		return nil
+	plain, sealed := newPreviewTime(), newPreviewTime()
+	for step := range slices.Chunk(attachments, attachmentStep) {
+		ctx := dropped(ctx)
+		texts, err := t.attachmentSnippets(ctx, preview, step, out, plain)
+		if err != nil {
+			return err
+		}
+		if err := t.sealedSnippets(ctx, preview, texts, out, sealed); err != nil {
+			return err
+		}
+		for _, i := range step {
+			// Without its attachment a row shows the start of its body.
+			if _, ok := out.attachments[i]; !ok && out.rows[i].CryptVersion > 0 {
+				bodies = append(bodies, i)
+			}
+		}
 	}
-	rows, err := t.q.TextSnippets(ctx, db.TextSnippetsParams{
-		Shas: shas, Stores: stores, Preview: *out.preview, BudgetMs: previewBudget.Milliseconds(),
-	})
-	if err != nil {
-		return fmt.Errorf("snippets: %w", err)
-	}
-	for _, r := range rows {
-		if i, ok := index[key{strings.TrimRight(r.Sha256, " "), r.StoreID}]; ok {
-			out.rows[i].Snippet = r.Snippet
+	for step := range slices.Chunk(bodies, bodyStep) {
+		ctx := dropped(ctx)
+		texts, err := t.sealedBodies(ctx, step, out)
+		if err != nil {
+			return err
+		}
+		if err := t.sealedSnippets(ctx, preview, texts, out, sealed); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// attachmentSnippets returns the matching attachment of each message of
-// shas, all of which matched p's query by an attachment only, with the
-// snippets of the query preview.
-func attachmentSnippets(ctx context.Context, q *db.Queries, p db.SearchMessagesPageParams, preview string, rowStores []int64, shas []string) ([]db.AttachmentSnippetsRow, error) {
-	rows, err := q.AttachmentSnippets(ctx, db.AttachmentSnippetsParams{
-		Query: *p.Query, Preview: preview, BudgetMs: previewBudget.Milliseconds(), Shas: shas, Accounts: p.Accounts, RowStores: rowStores,
+// sealedSnippets makes the snippets of decrypted texts, by index of the
+// page.
+func (t *textSearcher) sealedSnippets(ctx context.Context, preview string, texts map[int]string, out *textRows, left *previewTime) error {
+	rows := slices.Sorted(maps.Keys(texts))
+	list := make([]string, len(rows))
+	for i, row := range rows {
+		list[i] = texts[row]
+	}
+	snippets, err := headlines(ctx, t.q, preview, list, left)
+	if err != nil {
+		return err
+	}
+	for i, row := range rows {
+		out.rows[row].Snippet = snippets[i]
+	}
+	return nil
+}
+
+// sealedBodies opens the bodies of the sealed rows of step.
+func (t *textSearcher) sealedBodies(ctx context.Context, step []int, out *textRows) (map[int]string, error) {
+	p := t.p
+	q := db.SealedBodiesParams{
+		Accounts:               p.Accounts,
+		ScopeAllFolderAccounts: p.ScopeAllFolderAccounts, ScopeFolderAccounts: p.ScopeFolderAccounts, ScopeFolders: p.ScopeFolders, ScopeAfter: p.After, ScopeBefore: p.Before,
+		ScopeAddressAccounts: p.ScopeAddressAccounts, ScopeAddressKeys: p.ScopeAddressKeys, ScopeAddressFrom: p.ScopeAddressFrom, ScopeAddressUntil: p.ScopeAddressUntil,
+	}
+	// The query's text hashes lose CHAR(64)'s padding, which only short
+	// test hashes have.
+	at := make(map[MessageKey]int, len(step))
+	for _, i := range step {
+		r := out.rows[i]
+		q.Stores, q.Shas = append(q.Stores, r.StoreID), append(q.Shas, r.Sha256)
+		at[MessageKey{Store: r.StoreID, SHA256: strings.TrimRight(r.Sha256, " ")}] = i
+	}
+	found, err := t.q.SealedBodies(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("sealed bodies: %w", err)
+	}
+	texts := map[int]string{}
+	for _, b := range found {
+		body, err := t.s.openBody(b.StoreID, b.Sha256, b.SealedBody)
+		if err != nil {
+			return nil, err
+		}
+		texts[at[MessageKey{Store: b.StoreID, SHA256: strings.TrimRight(b.Sha256, " ")}]] = body
+	}
+	return texts, nil
+}
+
+// attachmentSnippets finds the matching attachments of the rows of step, all
+// of which matched the query by an attachment only, and sets their snippets.
+// It returns the decrypted texts (#22) of the sealed ones, whose snippets
+// are still to be made.
+func (t *textSearcher) attachmentSnippets(ctx context.Context, preview string, step []int, out *textRows, left *previewTime) (map[int]string, error) {
+	p := t.p
+	shas := make([]string, len(step))
+	for i, row := range step {
+		shas[i] = out.rows[row].Sha256
+	}
+	start := time.Now()
+	found, err := t.q.AttachmentSnippets(ctx, db.AttachmentSnippetsParams{
+		Query: *p.Query, Preview: preview, BudgetMs: left.ms(), Shas: shas, Accounts: p.Accounts, RowStores: t.rowStores,
 		ScopeAllFolderAccounts: p.ScopeAllFolderAccounts, ScopeFolderAccounts: p.ScopeFolderAccounts, ScopeFolders: p.ScopeFolders, ScopeAfter: p.After, ScopeBefore: p.Before,
 		ScopeAddressAccounts: p.ScopeAddressAccounts, ScopeAddressKeys: p.ScopeAddressKeys, ScopeAddressFrom: p.ScopeAddressFrom, ScopeAddressUntil: p.ScopeAddressUntil,
 		QueryTokens: p.QueryTokens, QueryKeyTokens: p.QueryKeyTokens, TokenKeys: p.TokenKeys,
@@ -726,7 +802,59 @@ func attachmentSnippets(ctx context.Context, q *db.Queries, p db.SearchMessagesP
 	if err != nil {
 		return nil, fmt.Errorf("attachment snippets: %w", err)
 	}
-	return rows, nil
+	left.spend(start)
+	byHash := make(map[string]db.AttachmentSnippetsRow, len(found))
+	for _, a := range found {
+		byHash[strings.TrimRight(a.Sha256, " ")] = a
+	}
+	texts := map[int]string{}
+	for _, row := range step {
+		a, ok := byHash[strings.TrimRight(out.rows[row].Sha256, " ")]
+		if !ok {
+			continue
+		}
+		out.rows[row].Snippet = a.Snippet
+		m := MatchedAttachment{Part: int(a.PartIndex), Filename: a.Filename}
+		if a.CryptVersion > 0 {
+			c, err := t.s.openAttachment(a.StoreID, a.Sha256, int(a.PartIndex), a.Sealed)
+			if err != nil {
+				return nil, err
+			}
+			m.Filename, texts[row] = c.Filename, c.Text
+		}
+		out.attachments[row] = m
+	}
+	return texts, nil
+}
+
+// textSnippets sets the snippets of the plaintext rows that did not match by
+// an attachment, in one statement: it returns only the snippets.
+func (t *textSearcher) textSnippets(ctx context.Context, preview string, out *textRows) error {
+	index := map[MessageKey]int{}
+	var shas []string
+	var stores []int64
+	for i, r := range out.rows {
+		if _, ok := out.attachments[i]; ok || r.CryptVersion > 0 {
+			continue
+		}
+		index[MessageKey{Store: r.StoreID, SHA256: strings.TrimRight(r.Sha256, " ")}] = i
+		shas, stores = append(shas, r.Sha256), append(stores, r.StoreID)
+	}
+	if len(shas) == 0 {
+		return nil
+	}
+	rows, err := t.q.TextSnippets(ctx, db.TextSnippetsParams{
+		Shas: shas, Stores: stores, Preview: preview, BudgetMs: newPreviewTime().ms(),
+	})
+	if err != nil {
+		return fmt.Errorf("snippets: %w", err)
+	}
+	for _, r := range rows {
+		if i, ok := index[MessageKey{Store: r.StoreID, SHA256: strings.TrimRight(r.Sha256, " ")}]; ok {
+			out.rows[i].Snippet = r.Snippet
+		}
+	}
+	return nil
 }
 
 // keyQueries are the tsqueries over the search keys: for messages and

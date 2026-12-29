@@ -269,7 +269,7 @@ func (w *hashWorld) lookups(sc store.Scope, offline bool) map[string][]sentState
 }
 
 // hashQueries are the statements of the lookups that take the hash.
-var hashQueries = []string{"GetMessageSummary", "ListLocations", "OfflineFiles", "VisibleHashes", "OfflineHashLocations"}
+var hashQueries = []string{"GetMessageSummary", "LocationFacts", "ListLocations", "OfflineFiles", "VisibleHashes", "OfflineHashLocations"}
 
 // manyHashes are those that take a list of them, in one scan.
 var manyHashes = []string{"OfflineFiles", "VisibleHashes", "OfflineHashLocations"}
@@ -769,8 +769,8 @@ func TestHashQueriesListed(t *testing.T) {
 		marks    = "takes the hashes of messages just shown and reads all their copies: starting from the reader's folders costs many times more (docs/development/architecture.md, Lookups by message hash)"
 	)
 	listed := map[string]string{
-		"GetMessageSummary": byFolder, "ListLocations": byFolder, "OfflineFiles": byFolder, "VisibleHashes": byFolder, "OfflineHashLocations": byFolder,
-		"AttachmentSnippets": shown, "AuditSubjects": shown, "GoBDSelectedAmong": shown,
+		"GetMessageSummary": byFolder, "ListLocations": byFolder, "LocationFacts": byFolder, "OfflineFiles": byFolder, "VisibleHashes": byFolder, "OfflineHashLocations": byFolder,
+		"AttachmentSnippets": shown, "SealedBodies": shown, "AuditSubjects": shown, "GoBDSelectedAmong": shown,
 		"SearchMessagesPage": page, "SearchThreadsPage": page, "CountThreadPageMatches": counts,
 		"ListConversation": links, "ListShareOnlyLocations": marks,
 	}

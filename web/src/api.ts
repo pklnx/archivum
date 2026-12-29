@@ -1,4 +1,5 @@
 // Types and calls for the JSON API served by `archivum serve`.
+import { t } from "./i18n";
 
 export interface Folder {
   name: string;
@@ -56,6 +57,8 @@ export interface Account {
    */
   syncInterval: string;
   folders: Folder[];
+  /** folders is empty because the list was too large for the answer. */
+  foldersOmitted?: boolean;
   sync: SyncInfo;
   /** Messages whose copies in this account are all gone from the server. */
   goneMessages: number;
@@ -180,6 +183,8 @@ export interface SharedAccount {
   enabled: boolean;
   removed: boolean;
   folders: Folder[];
+  /** As in Account. */
+  foldersOmitted?: boolean;
   /** As in Account: the reader sees "Sign-in needed", only the owner reconnects. */
   auth?: AccountAuth;
   provider?: OAuthProviderId | null;
@@ -501,7 +506,9 @@ export interface MessageDetail extends MessageSummary {
   hasHtml: boolean;
   truncated: boolean;
   parts: Part[];
+  /** At most 1,000 of locationsTotal. */
   locations: Location[];
+  locationsTotal: number;
   /** The latest retention end over the locations; null if one is kept for ever. */
   retainUntil: string | null;
   /** One of the locations is on legal hold; only sent to admins. */
@@ -569,6 +576,11 @@ export const UNAUTHORIZED_EVENT = "mail-archive:unauthorized";
 const sessionPath = "/api/session";
 const setupPath = "/api/setup";
 
+/** Whether an error body names a step the login gate asks for. */
+function needsGate(b: Record<string, unknown>): boolean {
+  return b.passwordChangeRequired === true || b.twoFactorSetupRequired === true || b.grantSelectionRequired === true;
+}
+
 async function errorFor(path: string, res: Response): Promise<ApiError> {
   const err = await errorFrom(res);
   // The session ended, or the user still has to replace a generated
@@ -576,8 +588,7 @@ async function errorFor(path: string, res: Response): Promise<ApiError> {
   // An auditor's session without a grant (#393) likewise: the gate asks for one.
   // A 401 of the login steps (a wrong password, a wrong setup token) is no
   // ended session.
-  const b = err.body;
-  if ((res.status === 401 && !path.startsWith(sessionPath) && path !== setupPath) || b.passwordChangeRequired === true || b.twoFactorSetupRequired === true || b.grantSelectionRequired === true) {
+  if ((res.status === 401 && !path.startsWith(sessionPath) && path !== setupPath) || needsGate(err.body)) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
   return err;
@@ -590,6 +601,17 @@ export async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T>
   return (await res.json()) as T;
 }
 
+/** The refusals any GET can get for a large answer, in the UI's language; null for any other error. */
+function largeAnswerText(code: unknown): string | null {
+  if (code === "answers_busy") return t.answersBusy;
+  return code === "answer_too_large" ? t.answerTooLarge : null;
+}
+
+/** What an error body says, a large answer's refusal in the UI's language; null when it says nothing. */
+function errorText(body: Record<string, unknown>): string | null {
+  return largeAnswerText(body.code) ?? (typeof body.error === "string" ? body.error : null);
+}
+
 async function errorFrom(res: Response): Promise<ApiError> {
   let body: Record<string, unknown> = {};
   try {
@@ -597,7 +619,7 @@ async function errorFrom(res: Response): Promise<ApiError> {
   } catch {
     // not JSON
   }
-  return new ApiError(res.status, typeof body.error === "string" ? body.error : res.statusText, body);
+  return new ApiError(res.status, errorText(body) ?? res.statusText, body);
 }
 
 // Write requests carry JSON; the server rejects anything else (CSRF guard).
@@ -736,6 +758,35 @@ export const messageURL = {
   raw: (id: string) => `/api/messages/${id}/raw`,
   part: (id: string, n: number) => `/api/messages/${id}/parts/${n}`,
 };
+
+/**
+ * What the mail frame's error answer says (messageURL.html, which the
+ * browser loads, not fetch); null when it is not one of the API's. The frame
+ * does not tell the status, so unless the answer is a large answer's
+ * refusal, the session is asked for: if it ended, the login gate takes over,
+ * as after a 401 to a fetch.
+ */
+export function frameError(answer: string): string | null {
+  let body: Record<string, unknown> = {};
+  try {
+    const v: unknown = JSON.parse(answer);
+    if (typeof v === "object" && v !== null) body = v as Record<string, unknown>;
+  } catch {
+    // not JSON
+  }
+  const gate = () => window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  if (needsGate(body)) {
+    gate();
+  } else if (largeAnswerText(body.code) === null) {
+    sessionApi.get().then(
+      (s) => {
+        if (!s.user) gate();
+      },
+      () => {}, // the session is unknown: the message's error stands
+    );
+  }
+  return errorText(body);
+}
 
 export interface User {
   name: string;
@@ -898,9 +949,9 @@ export const apiKeyApi = {
   revokeAny: (id: number) => send("DELETE", `/api/api-keys/${id}`),
 };
 
-/** Seconds to wait after too many failed logins, from a 429 answer. */
+/** Seconds to wait after too many failed logins, from a 429 answer; not for a busy server, whose message says enough. */
 export function retryAfter(err: unknown): number | null {
-  if (!(err instanceof ApiError) || err.status !== 429) return null;
+  if (!(err instanceof ApiError) || err.status !== 429 || err.body.code === "answers_busy") return null;
   const s = err.body.retryAfter;
   return typeof s === "number" && s > 0 ? s : 60;
 }
@@ -1070,6 +1121,8 @@ export interface RetentionAccount {
   /** The customer group of the owner; null without an owner. */
   group: GroupRef | null;
   folders: string[];
+  /** folders is empty because the list was too large for the answer. */
+  foldersOmitted?: boolean;
 }
 
 export interface RetentionRules {
@@ -1176,4 +1229,6 @@ export interface DeletionReview {
   candidates: { sha256: string; size: number; retainUntil: string; state: "pending" | "deleted" | "kept" }[];
   /** How many candidates are listed; at most 1000. */
   listed: number;
+  /** Too many folders for the answer: the groups are by account and their folder is empty. */
+  foldersOmitted?: boolean;
 }

@@ -345,12 +345,12 @@ CROSS JOIN LATERAL (SELECT x.body_text FROM messages x WHERE x.sha256 = s.sha AN
 SELECT m.sha256, m.size, m.subject, m.from_addr, m.sent_at, m.sort_at, m.has_attachment,
        -- A sealed row (#22) shows subject, sender and preview from
        -- sealed_meta, opened in Go; its body_text is NULL. With a query,
-       -- its snippet is made in Go from sealed_body (Headlines).
+       -- its snippet is made in Go from its sealed_body, which is long and
+       -- is read a few rows at a time (SealedBodies, Headlines).
        -- no_summary (hold matching, which reads only sha256 and sort_at;
-       -- pklnx/archivum#95) skips sealed_body, the snippet and text_match.
-       -- Its zero value false keeps them.
+       -- pklnx/archivum#95) skips the snippet and text_match. Its zero
+       -- value false keeps them.
        m.store_id, m.crypt_version, m.sealed_meta,
-       (CASE WHEN sqlc.narg(query)::text IS NOT NULL AND NOT sqlc.arg(no_summary)::boolean AND m.crypt_version > 0 THEN m.sealed_body END)::bytea AS sealed_body,
        CASE
            WHEN sqlc.arg(no_summary)::boolean THEN ''
            WHEN sqlc.narg(query)::text IS NULL THEN left(coalesce(m.body_text, ''), 240)
@@ -517,12 +517,12 @@ LIMIT sqlc.arg(row_limit);
 SELECT m.sha256, m.size, m.subject, m.from_addr, m.sent_at, m.sort_at, m.has_attachment,
        -- A sealed row (#22) shows subject, sender and preview from
        -- sealed_meta, opened in Go; its body_text is NULL. With a query,
-       -- its snippet is made in Go from sealed_body (Headlines).
+       -- its snippet is made in Go from its sealed_body, which is long and
+       -- is read a few rows at a time (SealedBodies, Headlines).
        -- no_summary (hold matching, which reads only sha256 and sort_at;
-       -- pklnx/archivum#95) skips sealed_body, the snippet and text_match.
-       -- Its zero value false keeps them.
+       -- pklnx/archivum#95) skips the snippet and text_match. Its zero
+       -- value false keeps them.
        m.store_id, m.crypt_version, m.sealed_meta,
-       (CASE WHEN sqlc.narg(query)::text IS NOT NULL AND NOT sqlc.arg(no_summary)::boolean AND m.crypt_version > 0 THEN m.sealed_body END)::bytea AS sealed_body,
        CASE
            WHEN sqlc.arg(no_summary)::boolean THEN ''
            WHEN sqlc.narg(query)::text IS NULL THEN left(coalesce(m.body_text, ''), 240)

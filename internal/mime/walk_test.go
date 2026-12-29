@@ -416,3 +416,87 @@ func TestLimitHeader(t *testing.T) {
 		t.Errorf("short message: %q %v", got, err)
 	}
 }
+
+// writerFunc is a function as a Writer.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// TestPartHoldsNoHeader: while the body of a part is written, its header and
+// those of the parts around it are free. Counter-proofs: keep the header of
+// a container or of p in walk, or do not clone the ID in describe.
+func TestPartHoldsNoHeader(t *testing.T) {
+	long, value := strings.Repeat("a", maxPartHeaderBytes/4), strings.Repeat("a", maxMediaType-100)
+	raw := []byte("From: a\r\nX-A: " + long + "\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n" +
+		"--B\r\nX-A: " + long + "\r\nContent-Type: multipart/mixed; boundary=C\r\n\r\n" +
+		"--C\r\nX-A: " + long + "\r\nContent-Type: text/plain; x=" + value + "\r\nContent-Disposition: inline; x=" + value + "\r\nContent-Id: <i@x>" + strings.Repeat(" ", len(long)) + "\r\n\r\nhello\r\n--C--\r\n--B--\r\n")
+	heap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	before := heap()
+	var body bytes.Buffer
+	p, err := CopyPart(writerFunc(func(b []byte) (int, error) {
+		if held := int64(heap()) - int64(before); held > 150<<10 { //nolint:gosec // small
+			t.Errorf("%d KiB held while the body is written", held>>10)
+		}
+		return body.Write(b)
+	}), bytes.NewReader(raw), 0, 100)
+	if err != nil || body.String() != "hello" || p.ContentType != "text/plain" {
+		t.Errorf("part %+v, body %q, %v", p, body.String(), err)
+	}
+	runtime.KeepAlive(raw)
+}
+
+// TestWholeMailHoldsNoHeader is TestPartHoldsNoHeader for a message that is
+// one part itself.
+func TestWholeMailHoldsNoHeader(t *testing.T) {
+	for name, fields := range map[string]string{
+		"a long field": "X-A: " + strings.Repeat("a", MaxHeaderBytes*3/4) + "\r\n",
+		"many fields":  strings.Repeat("X-A: a\r\n", MaxHeaderFields-10),
+		"a long type":  "Content-Disposition: attachment; x=" + strings.Repeat("a", maxMediaType-100) + "\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := []byte("From: a\r\n" + fields + "Content-Type: application/zip; name=a.zip\r\n\r\nhello")
+			heap := func() uint64 {
+				runtime.GC()
+				runtime.GC()
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				return m.HeapAlloc
+			}
+			before := heap()
+			var body bytes.Buffer
+			p, err := CopyPart(writerFunc(func(b []byte) (int, error) {
+				if held := int64(heap()) - int64(before); held > 50<<10 { //nolint:gosec // small
+					t.Errorf("%d KiB held while the body is written", held>>10)
+				}
+				return body.Write(b)
+			}), bytes.NewReader(raw), 0, 100)
+			if err != nil || body.String() != "hello" || p.ContentType != "application/zip" || p.Filename != "a.zip" || p.Size != 5 {
+				t.Errorf("part %+v, body %q, %v", p, body.String(), err)
+			}
+			runtime.KeepAlive(raw)
+		})
+	}
+}
+
+// TestPartFieldsBounded: what a listed part keeps of its header is short.
+func TestPartFieldsBounded(t *testing.T) {
+	long := strings.Repeat("a", 10_000)
+	m := Parse(strings.NewReader(topB0 +
+		"--b0\r\nContent-Type: image/" + long + "\r\nContent-Id: <" + long + "@x>\r\nContent-Disposition: attachment; filename=" + long + "\r\n\r\nx\r\n" +
+		"--b0\r\nContent-Type: image/png\r\nContent-Id: <" + long[:maxContentID] + ">\r\n\r\nx\r\n--b0--\r\n"))
+	if len(m.Parts) != 2 {
+		t.Fatalf("parts %+v", m.Parts)
+	}
+	if p := m.Parts[0]; p.ContentType != "application/octet-stream" || p.ContentID != "" || len(p.Filename) != 255 || !p.Attachment {
+		t.Errorf("long fields: type %q, id of %d, name of %d, attachment %v", p.ContentType, len(p.ContentID), len(p.Filename), p.Attachment)
+	}
+	if p := m.Parts[1]; p.ContentType != "image/png" || len(p.ContentID) != maxContentID {
+		t.Errorf("longest id: type %q, id of %d", p.ContentType, len(p.ContentID))
+	}
+}

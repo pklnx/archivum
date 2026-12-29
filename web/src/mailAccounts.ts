@@ -16,6 +16,8 @@ export interface MailAccount {
   enabled: boolean;
   removed: boolean;
   folders: Folder[];
+  /** The folders were too many for the answer. */
+  foldersOmitted: boolean;
   /** Own accounts only; a shared account's sync is its owner's business ("idle", "ok"). */
   syncState: Account["sync"]["state"];
   health: Health;
@@ -27,6 +29,7 @@ export function mailAccounts(data: AccountsResponse): MailAccount[] {
     ...data.accounts.map(
       (a): MailAccount => ({
         key: a.name, name: a.name, owner: null, kind: a.kind, enabled: a.enabled, removed: a.removed, folders: a.folders,
+        foldersOmitted: a.foldersOmitted === true,
         syncState: a.sync.state, health: a.sync.health,
       }),
     ),
@@ -34,6 +37,7 @@ export function mailAccounts(data: AccountsResponse): MailAccount[] {
       (a): MailAccount => ({
         // An auditor's accounts (#393) carry no enabled flag and no counts: they read as enabled.
         key: a.key, name: a.name, owner: a.owner, kind: a.kind, enabled: a.enabled !== false, removed: a.removed, folders: a.folders,
+        foldersOmitted: a.foldersOmitted === true,
         syncState: "idle", health: "ok",
       }),
     ),

@@ -1,10 +1,13 @@
 package web
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -102,28 +105,59 @@ type offlineLocationsJSON struct {
 }
 
 func offlineAccount(a store.OfflineAccount) offlineAccountJSON {
-	out := offlineAccountJSON{
-		ID: a.ID, Name: a.Name, Kind: string(a.Kind), Removed: a.Removed, Offline: !a.Blocked,
-		Folders: make([]offlineFolderJSON, 0, len(a.Folders)),
-	}
+	out := offlineAccountJSON{ID: a.ID, Name: a.Name, Kind: string(a.Kind), Removed: a.Removed, Offline: !a.Blocked, Folders: []offlineFolderJSON{}}
 	if a.Blocked {
 		out.Reason = offlineReasonGroup
-	}
-	for _, f := range a.Folders {
-		out.Folders = append(out.Folders, offlineFolderJSON{ID: f.ID, Name: f.Name, Delimiter: f.Delimiter, UIDValidity: f.UIDValidity})
 	}
 	return out
 }
 
+// eachFolder calls fn with every folder of an account, by ID.
+type eachFolder func(fn func(store.OfflineFolder) error) error
+
 // offlineAccountTag is a hash over the account as GET /api/offline/accounts
 // sends it, so a field added there is in the tag too.
-func offlineAccountTag(a offlineAccountJSON) (string, error) {
-	b, err := json.Marshal(a)
-	if err != nil {
+func offlineAccountTag(a offlineAccountJSON, folders eachFolder) (string, error) {
+	h := sha256.New()
+	_, _ = io.WriteString(h, "account/1 ")
+	if err := writeOfflineAccount(h, a, folders); err != nil {
 		return "", err
 	}
-	h := sha256.Sum256(append([]byte("account/1 "), b...))
-	return base64.RawURLEncoding.EncodeToString(h[:16]), nil
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:16]), nil
+}
+
+// writeOfflineAccount writes a, whose Folders are empty, as json.Marshal
+// would write it with the given folders, but never holds them as a whole.
+func writeOfflineAccount(w io.Writer, a offlineAccountJSON, folders eachFolder) error {
+	b, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	const end = "]}" // of the folders, the last field, and the account
+	head, ok := bytes.CutSuffix(b, []byte("["+end))
+	if !ok {
+		return errors.New("the folders are not the last field of an account")
+	}
+	if _, err := w.Write(append(head, '[')); err != nil {
+		return err
+	}
+	first := true
+	if err := folders(func(f store.OfflineFolder) error {
+		b, err := json.Marshal(offlineFolderJSON{ID: f.ID, Name: f.Name, Delimiter: f.Delimiter, UIDValidity: f.UIDValidity})
+		if err != nil {
+			return err
+		}
+		if !first {
+			b = append([]byte{','}, b...)
+		}
+		first = false
+		_, err = w.Write(b)
+		return err
+	}); err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, end)
+	return err
 }
 
 func offlineLocation(l store.OfflineLocation) offlineLocationJSON {
@@ -150,18 +184,70 @@ func offlineLocation(l store.OfflineLocation) offlineLocationJSON {
 
 // handleOfflineAccounts is GET /api/offline/accounts: the own accounts
 // with their folders. One that the customer group rules out is named with
-// the reason, so that the app can say why it has no copy.
+// the reason, so that the app can say why it has no copy. The folders are
+// sent as they are read: together they can be large.
 func (s *Server) handleOfflineAccounts(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.OfflineAccounts(r.Context(), userID(r))
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	out := offlineAccountsJSON{Accounts: make([]offlineAccountJSON, 0, len(list))}
-	for _, a := range list {
-		out.Accounts = append(out.Accounts, offlineAccount(a))
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	sent := &sentWriter{w: w}
+	out := bufio.NewWriterSize(sent, offlineAccountsBuffer)
+	err = writeOfflineAccounts(out, list, func(a store.OfflineAccount) eachFolder {
+		return func(fn func(store.OfflineFolder) error) error {
+			return s.store.OfflineFolders(r.Context(), userID(r), a, fn)
+		}
+	})
+	if err == nil {
+		err = out.Flush()
 	}
-	s.writeJSON(w, http.StatusOK, out)
+	switch {
+	case err != nil && !sent.any:
+		s.failStore(w, r, err)
+	case err != nil:
+		s.log.Error("offline accounts cut off", "err", err)
+		panic(http.ErrAbortHandler) // never a list that looks complete
+	}
+}
+
+// offlineAccountsBuffer: a list below it is sent as a whole, and an error
+// before it is full still gets its own answer.
+const offlineAccountsBuffer = 64 << 10
+
+// sentWriter notes whether anything was written.
+type sentWriter struct {
+	w   io.Writer
+	any bool
+}
+
+func (s *sentWriter) Write(p []byte) (int, error) {
+	s.any = true
+	return s.w.Write(p)
+}
+
+// writeOfflineAccounts writes the answer of GET /api/offline/accounts
+// (offlineAccountsJSON) while it reads the folders.
+func writeOfflineAccounts(w io.Writer, list []store.OfflineAccount, folders func(store.OfflineAccount) eachFolder) error {
+	if _, err := io.WriteString(w, `{"accounts":[`); err != nil {
+		return err
+	}
+	for i, a := range list {
+		if i > 0 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		if err := writeOfflineAccount(w, offlineAccount(a), folders(a)); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "]}\n")
+	return err
 }
 
 // offlineFeed returns the feed, or answers 503 on a server without the
@@ -171,7 +257,11 @@ func (s *Server) offlineFeed(w http.ResponseWriter, r *http.Request) *store.Offl
 		s.fail(w, r, http.StatusServiceUnavailable, "offline copies need ARCHIVUM_SECRET_KEY on the server", nil)
 		return nil
 	}
-	return s.store.OfflineFeed(s.sealer, s.log)
+	feed := s.store.OfflineFeed(s.sealer, s.log)
+	feed.Tag = func(a store.OfflineAccount, folders func(func(store.OfflineFolder) error) error) (string, error) {
+		return offlineAccountTag(offlineAccount(a), folders)
+	}
+	return feed
 }
 
 // failOffline answers a failed page: 410 where the device starts again.
@@ -204,12 +294,7 @@ func (s *Server) handleOfflineChanges(w http.ResponseWriter, r *http.Request) {
 		Changes:  make([]any, 0, len(page.Locations)+len(page.Removed)),
 	}
 	for _, a := range page.Accounts {
-		tag, err := offlineAccountTag(offlineAccount(a))
-		if err != nil {
-			s.fail(w, r, http.StatusInternalServerError, "internal error", err)
-			return
-		}
-		out.Accounts = append(out.Accounts, offlineAccountTagJSON{ID: a.ID, Tag: tag})
+		out.Accounts = append(out.Accounts, offlineAccountTagJSON(a))
 	}
 	for _, l := range page.Locations {
 		out.Changes = append(out.Changes, offlineLocation(l))
@@ -249,7 +334,7 @@ func (s *Server) handleOfflineLocations(w http.ResponseWriter, r *http.Request) 
 		out.After = &page.After
 	}
 	// Encoded first: no entry for a page that cannot be sent.
-	body, err := encodeJSON(out)
+	body, err := encodeExact(out)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, "internal error", err)
 		return

@@ -39,6 +39,48 @@ func (q *Queries) AccountFolderIDs(ctx context.Context, arg AccountFolderIDsPara
 	return items, nil
 }
 
+const auditorGrantFolderSizes = `-- name: AuditorGrantFolderSizes :many
+SELECT (ga.grant_id || '/' || ga.account_id)::text AS key, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + $1::int)::bigint AS size
+FROM active_auditor_grant_accounts ga
+JOIN auditor_grant_folders gf ON gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
+WHERE ga.auditor_id = $2::bigint
+GROUP BY ga.grant_id, ga.account_id
+ORDER BY size, ga.grant_id, ga.account_id
+`
+
+type AuditorGrantFolderSizesParams struct {
+	RowCost   int32
+	AuditorID int64
+}
+
+type AuditorGrantFolderSizesRow struct {
+	Key  string
+	Size int64
+}
+
+// How much the folders of ListAuditorGrantAccounts load per grant and account,
+// the smallest list first (as FolderListSizes), with the key that omit takes.
+func (q *Queries) AuditorGrantFolderSizes(ctx context.Context, arg AuditorGrantFolderSizesParams) ([]AuditorGrantFolderSizesRow, error) {
+	rows, err := q.db.Query(ctx, auditorGrantFolderSizes, arg.RowCost, arg.AuditorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AuditorGrantFolderSizesRow
+	for rows.Next() {
+		var i AuditorGrantFolderSizesRow
+		if err := rows.Scan(&i.Key, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const auditorScopeAccounts = `-- name: AuditorScopeAccounts :many
 SELECT a.id, a.name, a.owner_id::bigint AS owner_id, u.name AS owner, a.kind, (a.removed_at IS NOT NULL)::boolean AS removed,
        ga.all_folders, ga.period_from, ga.period_until,
@@ -433,12 +475,18 @@ SELECT ga.grant_id, a.id AS account_id, a.name, ga.all_folders,
        array(SELECT f.name FROM auditor_grant_folders gf
              JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
              WHERE gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+               AND NOT (ga.grant_id || '/' || ga.account_id) = ANY ($1::text[])
              ORDER BY f.name)::text[] AS folders
 FROM active_auditor_grant_accounts ga
 JOIN accounts a ON a.id = ga.account_id
-WHERE ga.auditor_id = $1::bigint
+WHERE ga.auditor_id = $2::bigint
 ORDER BY ga.grant_id, a.name, a.id
 `
+
+type ListAuditorGrantAccountsParams struct {
+	Omit      []string
+	AuditorID int64
+}
 
 type ListAuditorGrantAccountsRow struct {
 	GrantID    int64
@@ -449,9 +497,10 @@ type ListAuditorGrantAccountsRow struct {
 }
 
 // The accounts of the auditor's active grants, only through the active
-// view: an ended grant shows no accounts (coordinator decision 31).
-func (q *Queries) ListAuditorGrantAccounts(ctx context.Context, auditorID int64) ([]ListAuditorGrantAccountsRow, error) {
-	rows, err := q.db.Query(ctx, listAuditorGrantAccounts, auditorID)
+// view: an ended grant shows no accounts (coordinator decision 31). omit as
+// in ListOwnerGrantAccounts.
+func (q *Queries) ListAuditorGrantAccounts(ctx context.Context, arg ListAuditorGrantAccountsParams) ([]ListAuditorGrantAccountsRow, error) {
+	rows, err := q.db.Query(ctx, listAuditorGrantAccounts, arg.Omit, arg.AuditorID)
 	if err != nil {
 		return nil, err
 	}
@@ -547,13 +596,19 @@ SELECT ga.grant_id, a.id AS account_id, a.name, ga.all_folders,
        array(SELECT f.name FROM auditor_grant_folders gf
              JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
              WHERE gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+               AND NOT (ga.grant_id || '/' || ga.account_id) = ANY ($1::text[])
              ORDER BY f.name)::text[] AS folders
 FROM auditor_grant_accounts ga
 JOIN auditor_grants g ON g.id = ga.grant_id
 JOIN accounts a ON a.id = ga.account_id AND a.owner_id = g.owner_id AND a.kind <> 'smtp'
-WHERE g.owner_id = $1
+WHERE g.owner_id = $2
 ORDER BY ga.grant_id, a.name, a.id
 `
+
+type ListOwnerGrantAccountsParams struct {
+	Omit    []string
+	OwnerID int64
+}
 
 type ListOwnerGrantAccountsRow struct {
 	GrantID    int64
@@ -564,9 +619,10 @@ type ListOwnerGrantAccountsRow struct {
 }
 
 // The accounts of an owner's grants that the owner still owns, with the
-// names of their granted folders.
-func (q *Queries) ListOwnerGrantAccounts(ctx context.Context, ownerID int64) ([]ListOwnerGrantAccountsRow, error) {
-	rows, err := q.db.Query(ctx, listOwnerGrantAccounts, ownerID)
+// names of their granted folders. An account whose key, grant_id/account_id,
+// is in omit comes without them: the lists can be too large for one answer.
+func (q *Queries) ListOwnerGrantAccounts(ctx context.Context, arg ListOwnerGrantAccountsParams) ([]ListOwnerGrantAccountsRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerGrantAccounts, arg.Omit, arg.OwnerID)
 	if err != nil {
 		return nil, err
 	}
@@ -764,6 +820,50 @@ func (q *Queries) LockGrant(ctx context.Context, id int64) (LockGrantRow, error)
 		&i.OwnerGroup,
 	)
 	return i, err
+}
+
+const ownerGrantFolderSizes = `-- name: OwnerGrantFolderSizes :many
+SELECT (ga.grant_id || '/' || ga.account_id)::text AS key, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + $1::int)::bigint AS size
+FROM auditor_grant_accounts ga
+JOIN auditor_grants g ON g.id = ga.grant_id
+JOIN accounts a ON a.id = ga.account_id AND a.owner_id = g.owner_id AND a.kind <> 'smtp'
+JOIN auditor_grant_folders gf ON gf.grant_id = ga.grant_id AND gf.account_id = ga.account_id
+JOIN folders f ON f.id = gf.folder_id AND f.account_id = gf.account_id
+WHERE g.owner_id = $2
+GROUP BY ga.grant_id, ga.account_id
+ORDER BY size, ga.grant_id, ga.account_id
+`
+
+type OwnerGrantFolderSizesParams struct {
+	RowCost int32
+	OwnerID int64
+}
+
+type OwnerGrantFolderSizesRow struct {
+	Key  string
+	Size int64
+}
+
+// How much the folders of ListOwnerGrantAccounts load per grant and account,
+// the smallest list first (as FolderListSizes), with the key that omit takes.
+func (q *Queries) OwnerGrantFolderSizes(ctx context.Context, arg OwnerGrantFolderSizesParams) ([]OwnerGrantFolderSizesRow, error) {
+	rows, err := q.db.Query(ctx, ownerGrantFolderSizes, arg.RowCost, arg.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []OwnerGrantFolderSizesRow
+	for rows.Next() {
+		var i OwnerGrantFolderSizesRow
+		if err := rows.Scan(&i.Key, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const revokeCrossingGrants = `-- name: RevokeCrossingGrants :many

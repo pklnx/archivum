@@ -571,16 +571,19 @@ func TestScopeParamsInEveryQuery(t *testing.T) {
 						continue
 					}
 					checked++
-					period := fields["ScopeAfter"] && fields["ScopeBefore"] || fields["After"] && fields["Before"]
+					sizes := ts.Name.Name == "FolderListSizesParams"
+					period := sizes || fields["ScopeAfter"] && fields["ScopeBefore"] || fields["After"] && fields["Before"]
 					if !fields["ScopeAllFolderAccounts"] || !fields["ScopeFolderAccounts"] || !fields["ScopeFolders"] || !period {
 						t.Errorf("%s (%s) takes a scope's accounts without its folders and period", ts.Name.Name, filepath.Base(p))
 					}
 					// Access by address (#128): the address arm's four
 					// arrays too. ListFolderCounts counts per folder and
 					// lists no folder of an address account (its address
-					// accounts go to AddressFolderCounts).
+					// accounts go to AddressFolderCounts). FolderListSizes
+					// measures the names of the folders it lists; which ones
+					// these are does not depend on the period either.
 					address := fields["ScopeAddressAccounts"] && fields["ScopeAddressKeys"] && fields["ScopeAddressFrom"] && fields["ScopeAddressUntil"]
-					if !address && ts.Name.Name != "ListFolderCountsParams" {
+					if !address && !sizes && ts.Name.Name != "ListFolderCountsParams" {
 						t.Errorf("%s (%s) takes a scope's accounts without its address entries", ts.Name.Name, filepath.Base(p))
 					}
 				}

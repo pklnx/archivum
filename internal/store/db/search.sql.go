@@ -11,6 +11,57 @@ import (
 	"time"
 )
 
+const folderListSizes = `-- name: FolderListSizes :many
+SELECT f.account_id, sum(octet_length(to_json(f.name)::text) + 5 * (length(f.name) - length(translate(f.name, '<>&', ''))) + $1::int)::bigint AS size
+FROM folders f
+WHERE f.account_id = ANY ($2::bigint[])
+  AND (f.account_id = ANY ($3::bigint[]) OR scope_folder_granted(f.account_id, f.id, $4::bigint[], $5::bigint[]))
+GROUP BY f.account_id
+ORDER BY size, f.account_id
+`
+
+type FolderListSizesParams struct {
+	RowCost                int32
+	Accounts               []int64
+	ScopeAllFolderAccounts []int64
+	ScopeFolderAccounts    []int64
+	ScopeFolders           []int64
+}
+
+type FolderListSizesRow struct {
+	AccountID int64
+	Size      int64
+}
+
+// How much the folders of ListFolderCounts load per account, the smallest
+// list first: the length of each name as JSON writes it, and row_cost for
+// the rest of its row. Read when the lists are too large for one answer.
+func (q *Queries) FolderListSizes(ctx context.Context, arg FolderListSizesParams) ([]FolderListSizesRow, error) {
+	rows, err := q.db.Query(ctx, folderListSizes,
+		arg.RowCost,
+		arg.Accounts,
+		arg.ScopeAllFolderAccounts,
+		arg.ScopeFolderAccounts,
+		arg.ScopeFolders,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FolderListSizesRow
+	for rows.Next() {
+		var i FolderListSizesRow
+		if err := rows.Scan(&i.AccountID, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getMessageSummary = `-- name: GetMessageSummary :one
 WITH matching AS MATERIALIZED (
     SELECT m.sha256, m.store_id, m.size, m.message_id, m.subject, m.from_addr, m.sent_at, m.sort_at, m.stored_path,
@@ -362,7 +413,8 @@ WHERE l.id = ANY (ARRAY(
   AND (f.account_id = ANY ($4::bigint[]) OR scope_folder_granted(f.account_id, f.id, $7::bigint[], $5::bigint[]) OR f.account_id = ANY ($6::bigint[]) AND scope_address_granted(l.id, f.account_id, $6::bigint[], $8::text[], $9::timestamptz[], $10::timestamptz[]))
   AND ($11::timestamptz IS NULL OR m.sort_at >= $11::timestamptz)
   AND ($12::timestamptz IS NULL OR m.sort_at < $12::timestamptz)
-ORDER BY superseded, a.name, u.name, a.id, f.name
+ORDER BY superseded, a.name, u.name, a.id, f.name, l.id
+LIMIT $13
 `
 
 type ListLocationsParams struct {
@@ -378,6 +430,7 @@ type ListLocationsParams struct {
 	ScopeAddressUntil      []time.Time
 	ScopeAfter             *time.Time
 	ScopeBefore            *time.Time
+	RowLimit               int32
 }
 
 type ListLocationsRow struct {
@@ -411,7 +464,8 @@ type ListLocationsRow struct {
 	OnHold               bool
 }
 
-// The locations of a message in the scope's accounts, current ones first.
+// The first row_limit locations of a message in the scope's accounts,
+// current ones first.
 // A location is superseded when the folder's UIDVALIDITY changed since it
 // was stored: the server renumbered the folder, and the rescan added a new
 // location for every message still there. Superseded locations stay as
@@ -434,6 +488,7 @@ func (q *Queries) ListLocations(ctx context.Context, arg ListLocationsParams) ([
 		arg.ScopeAddressUntil,
 		arg.ScopeAfter,
 		arg.ScopeBefore,
+		arg.RowLimit,
 	)
 	if err != nil {
 		return nil, err
@@ -590,6 +645,182 @@ SELECT set_config('jit', 'off', true), set_config('enable_seqscan', 'off', true)
 func (q *Queries) LocalHashLookup(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, localHashLookup)
 	return err
+}
+
+const locationFacts = `-- name: LocationFacts :many
+SELECT x.account_id, count(*) AS locations, bool_or(x.on_hold)::boolean AS on_hold,
+       bool_or(x.until = 'infinity')::boolean AS kept_forever,
+       LEAST(max(x.until), '9999-12-31')::timestamptz AS retain_until
+FROM (SELECT f.account_id, location_held(l.message_sha256, l.folder_id, m.sent_at, l.internal_date) AS on_hold, r.until
+      FROM message_locations l
+      -- OFFSET 0: the row of each location, never the messages of the period first.
+      CROSS JOIN LATERAL (SELECT sha256, size, message_id, subject, from_addr, sent_at, stored_path, created_at, body_text, sort_at, search, to_addr, cc_addr, attachment_names, has_attachment, index_version, in_reply_to, reference_ids, thread_id, seq, store_id, split_from_seq, crypt_version, crypt_key_id, sealed_meta, sealed_body, tokens, id_tag, in_reply_to_tag, reference_tags, thread_tag, search_store FROM messages mm WHERE mm.sha256 = l.message_sha256 AND mm.store_id = l.store_id OFFSET 0) m
+      JOIN folders f ON f.id = l.folder_id
+      CROSS JOIN LATERAL (SELECT location_retain_until(l.folder_id, m.sent_at, l.internal_date, m.created_at) AS until) r
+      WHERE l.id = ANY (ARRAY(
+            SELECT l.id
+            FROM unnest(ARRAY[$1::bpchar]) AS s (sha)
+            CROSS JOIN LATERAL (
+                SELECT pf.id FROM folders pf
+                WHERE pf.account_id = ANY ($2::bigint[])
+                  AND (pf.account_id = ANY ($3::bigint[]) OR pf.id = ANY ($4::bigint[]) OR pf.account_id = ANY ($5::bigint[]))
+                OFFSET 0) p
+            CROSS JOIN LATERAL (
+                SELECT pl.id, pl.folder_id, pl.store_id FROM message_locations pl
+                WHERE pl.folder_id = p.id AND pl.message_sha256 >= s.sha AND pl.message_sha256 <= s.sha
+                OFFSET 0) l
+            JOIN folders f ON f.id = l.folder_id
+            WHERE f.account_id = ANY ($2::bigint[])
+              AND (f.account_id = ANY ($3::bigint[]) OR scope_folder_granted(f.account_id, f.id, $6::bigint[], $4::bigint[]) OR f.account_id = ANY ($5::bigint[]) AND scope_address_granted(l.id, f.account_id, $5::bigint[], $7::text[], $8::timestamptz[], $9::timestamptz[]))))
+        AND f.account_id = ANY ($2::bigint[])
+        AND (f.account_id = ANY ($3::bigint[]) OR scope_folder_granted(f.account_id, f.id, $6::bigint[], $4::bigint[]) OR f.account_id = ANY ($5::bigint[]) AND scope_address_granted(l.id, f.account_id, $5::bigint[], $7::text[], $8::timestamptz[], $9::timestamptz[]))
+        AND ($10::timestamptz IS NULL OR m.sort_at >= $10::timestamptz)
+        AND ($11::timestamptz IS NULL OR m.sort_at < $11::timestamptz)
+      OFFSET 0) x
+GROUP BY x.account_id
+ORDER BY x.account_id
+`
+
+type LocationFactsParams struct {
+	Sha256                 string
+	Accounts               []int64
+	ScopeAllFolderAccounts []int64
+	ScopeFolders           []int64
+	ScopeAddressAccounts   []int64
+	ScopeFolderAccounts    []int64
+	ScopeAddressKeys       []string
+	ScopeAddressFrom       []time.Time
+	ScopeAddressUntil      []time.Time
+	ScopeAfter             *time.Time
+	ScopeBefore            *time.Time
+}
+
+type LocationFactsRow struct {
+	AccountID   int64
+	Locations   int64
+	OnHold      bool
+	KeptForever bool
+	RetainUntil time.Time
+}
+
+// What all locations of a message in the scope's accounts say together, one
+// row per account: a message can have more locations than an answer lists
+// (ListLocations). The locations are found as there, with the end of the
+// retention period and the holds as there. OFFSET 0 keeps the grouping from
+// choosing how they are found: it would start from all locations of the
+// folders. Runs after LocalHashLookup.
+func (q *Queries) LocationFacts(ctx context.Context, arg LocationFactsParams) ([]LocationFactsRow, error) {
+	rows, err := q.db.Query(ctx, locationFacts,
+		arg.Sha256,
+		arg.Accounts,
+		arg.ScopeAllFolderAccounts,
+		arg.ScopeFolders,
+		arg.ScopeAddressAccounts,
+		arg.ScopeFolderAccounts,
+		arg.ScopeAddressKeys,
+		arg.ScopeAddressFrom,
+		arg.ScopeAddressUntil,
+		arg.ScopeAfter,
+		arg.ScopeBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LocationFactsRow
+	for rows.Next() {
+		var i LocationFactsRow
+		if err := rows.Scan(
+			&i.AccountID,
+			&i.Locations,
+			&i.OnHold,
+			&i.KeptForever,
+			&i.RetainUntil,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sealedBodies = `-- name: SealedBodies :many
+SELECT m.sha256::text AS sha256, m.store_id, m.sealed_body
+FROM (SELECT ks.store_id, kh.sha FROM unnest($1::bigint[]) WITH ORDINALITY AS ks (store_id, i)
+      JOIN unnest($2::bpchar[]) WITH ORDINALITY AS kh (sha, i) ON kh.i = ks.i) AS k
+CROSS JOIN LATERAL (
+    SELECT x.sha256, x.store_id, x.sealed_body, x.sort_at FROM messages x
+    WHERE x.sha256 = k.sha AND x.store_id = k.store_id
+    OFFSET 0) m
+WHERE EXISTS (
+      SELECT 1 FROM message_locations l
+      JOIN folders f ON f.id = l.folder_id
+      WHERE l.message_sha256 = m.sha256 AND l.store_id = m.store_id
+        AND f.account_id = ANY ($3::bigint[])
+        AND (f.account_id = ANY ($4::bigint[]) OR scope_folder_granted(f.account_id, f.id, $5::bigint[], $6::bigint[]) OR f.account_id = ANY ($7::bigint[]) AND scope_address_granted(l.id, f.account_id, $7::bigint[], $8::text[], $9::timestamptz[], $10::timestamptz[])))
+  AND ($11::timestamptz IS NULL OR m.sort_at >= $11::timestamptz)
+  AND ($12::timestamptz IS NULL OR m.sort_at < $12::timestamptz)
+`
+
+type SealedBodiesParams struct {
+	Stores                 []int64
+	Shas                   []string
+	Accounts               []int64
+	ScopeAllFolderAccounts []int64
+	ScopeFolderAccounts    []int64
+	ScopeFolders           []int64
+	ScopeAddressAccounts   []int64
+	ScopeAddressKeys       []string
+	ScopeAddressFrom       []time.Time
+	ScopeAddressUntil      []time.Time
+	ScopeAfter             *time.Time
+	ScopeBefore            *time.Time
+}
+
+type SealedBodiesRow struct {
+	Sha256     string
+	StoreID    int64
+	SealedBody []byte
+}
+
+// The sealed texts of listed messages (#22), for their snippets: stores[i]
+// is the store of the copy listed for shas[i]. Only through a location of
+// that copy in the scope, as SearchMessagesPage lists it. Runs in
+// textPage's transaction.
+func (q *Queries) SealedBodies(ctx context.Context, arg SealedBodiesParams) ([]SealedBodiesRow, error) {
+	rows, err := q.db.Query(ctx, sealedBodies,
+		arg.Stores,
+		arg.Shas,
+		arg.Accounts,
+		arg.ScopeAllFolderAccounts,
+		arg.ScopeFolderAccounts,
+		arg.ScopeFolders,
+		arg.ScopeAddressAccounts,
+		arg.ScopeAddressKeys,
+		arg.ScopeAddressFrom,
+		arg.ScopeAddressUntil,
+		arg.ScopeAfter,
+		arg.ScopeBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SealedBodiesRow
+	for rows.Next() {
+		var i SealedBodiesRow
+		if err := rows.Scan(&i.Sha256, &i.StoreID, &i.SealedBody); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const searchTokenInput = `-- name: SearchTokenInput :one

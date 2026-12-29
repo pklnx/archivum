@@ -146,6 +146,12 @@ an access level, needs a login.
   client, so all clients share the address limit; the limit per user name
   still applies. Close to the address limit, logins through the proxy are
   checked one after another.
+- **Large answers.** The server limits how much memory it sets aside for the
+  answers to signed-in users, in all and per user, whatever number of sessions,
+  API keys and devices a user has. Further requests wait for a limited time
+  and then get `429`. What one answer may load is limited too. Attachments and
+  original files are sent piece by piece and are not held in memory as a whole,
+  and only a few attachments at a time are looked up in their mail.
 
 Each user sees only their own accounts, the accounts other users shared with
 them and the mail found in them, and the journal mail their [access by

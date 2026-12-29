@@ -867,11 +867,30 @@ type RetentionAccount struct {
 	GroupID *int64
 	Group   string
 	Folders []string
+	// FoldersOmitted: Folders is empty because the lists of all accounts
+	// are too large for one answer.
+	FoldersOmitted bool
 }
 
-// RetentionAccounts lists every account with its owner and folders.
+// RetentionAccounts lists every account with its owner and folders. When
+// they are too large for one answer (WithReadLimit), the largest folder
+// lists are left out.
 func (s *Store) RetentionAccounts(ctx context.Context) ([]RetentionAccount, error) {
-	rows, err := s.q.ListRetentionAccounts(ctx)
+	omit := []int64{}
+	var rows []db.ListRetentionAccountsRow
+	read := func() (err error) {
+		rows, err = s.q.ListRetentionAccounts(ctx, omit)
+		return err
+	}
+	err := attempt(ctx, read)
+	if mustShorten(ctx, err) {
+		sizes, serr := s.q.RetentionFolderSizes(dropped(ctx), folderElementCost)
+		if serr != nil {
+			return nil, serr
+		}
+		omit = tooLarge(sizes, func(r db.RetentionFolderSizesRow) (int64, int64) { return r.AccountID, r.Size })
+		err = read()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -880,6 +899,7 @@ func (s *Store) RetentionAccounts(ctx context.Context) ([]RetentionAccount, erro
 		out[i] = RetentionAccount{
 			ID: r.ID, Name: r.Name, Kind: AccountKind(r.Kind), Removed: r.Removed, Owner: deref(r.Owner),
 			GroupID: r.GroupID, Group: deref(r.GroupName), Folders: nonNil(r.Folders),
+			FoldersOmitted: slices.Contains(omit, r.ID),
 		}
 	}
 	return out, nil

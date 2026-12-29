@@ -37,6 +37,10 @@ const (
 	MaxDepth = 20
 	// maxDecoded bounds the decoded bytes read from one message.
 	maxDecoded = 256 << 20
+	// maxPartType and maxContentID bound what a Part keeps of its header.
+	// A longer type is no known one, and a longer ID fits no header line.
+	maxPartType  = 255
+	maxContentID = 998
 )
 
 // errLimit stops a walk at one of the limits.
@@ -59,7 +63,7 @@ type Message struct {
 }
 
 // Part is a leaf MIME part. Index is its position among all leaf parts and
-// addresses it in OpenPart.
+// addresses it in CopyPart.
 type Part struct {
 	Index       int
 	ContentType string
@@ -134,7 +138,9 @@ func OpenPart(r io.Reader, index int, maxSize int64) (Part, []byte, error) {
 }
 
 // CopyPart writes the decoded content of the leaf part with the given index
-// to dst, up to maxSize bytes, and returns the part with its decoded Size.
+// to dst, up to maxSize bytes, and returns the part with its decoded Size. It
+// writes the body as it comes from r and holds nothing of it, nor the headers
+// that it has read.
 func CopyPart(dst io.Writer, r io.Reader, index int, maxSize int64) (Part, error) {
 	w, err := open(r)
 	if err != nil {
@@ -148,7 +154,9 @@ func CopyPart(dst io.Writer, r io.Reader, index int, maxSize int64) (Part, error
 	err = w.walk(func(part *message.Entity, i int) error {
 		if i == index {
 			found = describe(part, i)
-			n, err := io.Copy(dst, io.LimitReader(part.Body, maxSize+1))
+			body := part.Body
+			*part = message.Entity{} // not held while the body is written: a message without parts is w.root
+			n, err := io.Copy(dst, io.LimitReader(body, maxSize+1))
 			if err != nil {
 				return err
 			}
@@ -250,7 +258,7 @@ type Attachment struct {
 // the largest decoded size to read of a part; a part for which it returns
 // 0 or less is skipped. Indexes and the guards (MaxParts, MaxDepth, decoded
 // bytes) are those of Parse, so an Attachment's Index addresses the same
-// part as in OpenPart. fn returns false to stop the walk. The error is that
+// part as in CopyPart. fn returns false to stop the walk. The error is that
 // of reading the message, if any; fn has seen the parts read until then.
 func Attachments(r io.Reader, limit func(Part) int64, fn func(Attachment) bool) error {
 	return attachments(r, limit, fn, maxDecoded, func(b io.Reader) io.Reader { return b })
@@ -362,7 +370,10 @@ func Index(r io.Reader) Indexed {
 func describe(part *message.Entity, index int) Part {
 	p := Part{Index: index, ContentType: "text/plain"}
 	if t, _, err := part.Header.ContentType(); err == nil && t != "" {
-		p.ContentType = strings.ToLower(t)
+		p.ContentType = strings.ToLower(strings.Clone(t))
+		if len(t) > maxPartType {
+			p.ContentType = "application/octet-stream"
+		}
 	}
 	disp, params, _ := part.Header.ContentDisposition()
 	p.Filename = params["filename"]
@@ -372,7 +383,9 @@ func describe(part *message.Entity, index int) Part {
 		}
 	}
 	p.Filename = sanitizeFilename(p.Filename)
-	p.ContentID = strings.Trim(strings.TrimSpace(part.Header.Get("Content-Id")), "<>")
+	if id := strings.Trim(strings.TrimSpace(part.Header.Get("Content-Id")), "<>"); len(id) <= maxContentID {
+		p.ContentID = strings.Clone(id)
+	}
 	switch strings.ToLower(disp) {
 	case "attachment":
 		p.Attachment = true
@@ -429,7 +442,8 @@ func sanitizeFilename(name string) string {
 		}
 		return r
 	}, name)
-	return truncate(strings.TrimSpace(name), 255)
+	// Cloned: the short name must not keep a long header.
+	return strings.Clone(truncate(strings.TrimSpace(name), 255))
 }
 
 // clean makes text safe for PostgreSQL TEXT columns and JSON.

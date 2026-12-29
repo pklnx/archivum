@@ -28,8 +28,10 @@ const (
 	maxPreviewAny     = 32 // words of the last resort
 )
 
-// previewBudget is how long a statement makes previews: the rows after
-// that show the beginning of their text. A variable only for tests.
+// previewBudget is how long the previews of a page are made, for each of the
+// three statements that make them (AttachmentSnippets, Headlines,
+// TextSnippets), however often it runs: the rows after that show the
+// beginning of their text. A variable only for tests.
 var previewBudget = 10 * time.Second
 
 // previewQuery returns the query of the previews as tsquery text, from the

@@ -1727,9 +1727,23 @@ throughput, run a second worker *process*: another worker service or
   and 224 MiB more. Raise `mem_limit` and `WORKER_GOMEMLIMIT` with them. For
   PDFs, a second worker process helps; a second slot in one process does
   not.
-- **The web server** sets no memory limit by default, as before. Hosts that
-  want one and run the jobs in the web server give it 1536 MiB with
+- **The web server** has no `mem_limit` by default. It sets itself a soft limit
+  of 640 MiB for Go's memory, which keeps it, without jobs, within its 768 MiB:
+  near the limit Go frees memory sooner, for some processor time. It sets none if
+  `GOMEMLIMIT` is set, with more than one job at a time, or if one of the
+  [IMAP limits](#settings-and-their-memory) is raised. Hosts that want a
+  `mem_limit` and run the jobs in the web server give it 1536 MiB with
   `GOMEMLIMIT=1152MiB` (`1344MiB` with `ARCHIVUM_OCR=off`).
+- **Answers of the web server.** At most 336 MiB are set aside for answers that
+  are being made and sent, and at most 120 MiB per user. The process needs more
+  than that, because Go frees memory with a delay: at most 665 MiB in our
+  measurements with 2 cores and 4 GB, with two devices fetching offline copies
+  at the same time. When the limit is reached, requests wait up to 40 seconds
+  and then get `429`; the log says `answers refused: too many in progress`.
+  These limits are fixed. An attachment can wait up to 5 minutes for its turn
+  before its first byte, so a reverse proxy that waits for less (nginx:
+  `proxy_read_timeout`, 60 seconds by default) can end such a download with an
+  error.
 - **Waiting time:** with one worker, new mail waits behind at most one
   running job of older mail, which ends within its time limit. OCR runs
   beside it: in the worker it shares `cpus: 1.0`, so new mail's text can
@@ -2250,9 +2264,10 @@ below that, under 30 MiB.
 | `ARCHIVUM_IMAP_MAX_FOLDERS` | 10,000 | 100 to 200,000 | up to about 13 MiB per 1,000 folders (folder names of 1,024 bytes; real ones need a quarter of that) |
 | `ARCHIVUM_IMAP_IDLE_TIMEOUT` | 2m | 30s to 30m | none; a silent server holds the sync worker longer |
 
-**Raise the web server's memory with them.** The web server sets no memory
-limit by default; on a 4 GB host a raised limit takes its memory from the
-page cache. A host that sets one (see [Hardware and budgets](#hardware-and-budgets))
+**Raise the web server's memory with them.** With one of the first three
+above its default, the web server sets itself no
+[memory limit](#hardware-and-budgets); on a 4 GB host a raised limit takes its
+memory from the page cache. A host that sets one (see [Hardware and budgets](#hardware-and-budgets))
 adds the cost above to both `mem_limit` and `GOMEMLIMIT`. Set them in `.env`
 and restart with `docker compose up -d web`; Compose passes them to the web
 server and to `./archivum`.

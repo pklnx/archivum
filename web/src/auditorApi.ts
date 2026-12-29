@@ -26,8 +26,8 @@ export interface Grant {
   revokedAt: string | null;
   revokeReason: RevokeReason | null;
   state: "active" | "scheduled" | "expired" | "revoked" | "suspended";
-  /** folders null: all folders, also later ones. */
-  accounts: { name: string; folders: string[] | null }[];
+  /** folders null: all folders, also later ones; foldersOmitted: selected ones, too many for the answer. */
+  accounts: { name: string; folders: string[] | null; foldersOmitted?: boolean }[];
 }
 
 /** A new grant. Dates are instants; startsAt null starts it now. */

@@ -280,6 +280,30 @@ describe("attachFrameFit", () => {
     f.detach();
   });
 
+  it("hides an answer that is not HTML as soon as it is there, and reports it once it has loaded", () => {
+    const raf = animationFrames();
+    const { box, frame, doc } = setup({ content: () => 44 });
+    Object.defineProperty(doc, "contentType", { value: "application/json", configurable: true });
+    const refused = vi.fn();
+    const f = attachFrameFit(frame, box, "800px", origin, refused);
+    // Committed, not loaded: hidden already, its text may still be coming.
+    expect(frame.style.visibility).toBe("hidden");
+    expect(refused).not.toHaveBeenCalled();
+    frame.dispatchEvent(new Event("load"));
+    expect(refused.mock.calls).toEqual([[doc]]);
+    expect(frame.style.visibility).toBe("hidden");
+    expect(frame.hasAttribute("inert")).toBe(true);
+    expect(f.height()).toBe("800px");
+    expect(raf.pending()).toBe(0);
+    // A mail in the same frame shows again.
+    Object.defineProperty(doc, "contentType", { value: "text/html" });
+    frame.dispatchEvent(new Event("load"));
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(frame.style.visibility).toBe("");
+    expect(frame.hasAttribute("inert")).toBe(false);
+    f.detach();
+  });
+
   it("does not count fits that leave the height as it is", () => {
     const raf = animationFrames();
     const { box, frame, doc } = setup({ content: () => 1000 });

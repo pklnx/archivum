@@ -58,6 +58,9 @@ type OfflineFeed struct {
 	// pageSize and scanLimit are offlinePageSize and offlineScanLimit;
 	// tests lower them.
 	pageSize, scanLimit int
+	// Tag names the state of an account in the pages of Changes; folders
+	// calls its argument with each of the account's folders, by ID.
+	Tag func(a OfflineAccount, folders func(func(OfflineFolder) error) error) (string, error)
 	// beforePosition runs between the reading of a page and the writing
 	// of its position; tests hold a request there.
 	beforePosition func()
@@ -69,6 +72,13 @@ func (s *Store) OfflineFeed(sealer *crypto.Sealer, log *slog.Logger) *OfflineFee
 	return &OfflineFeed{s: s, sealer: sealer, log: log, pageSize: offlinePageSize, scanLimit: offlineScanLimit}
 }
 
+// OfflineAccountTag is an account in a page of changes, with its state as
+// OfflineFeed.Tag names it.
+type OfflineAccountTag struct {
+	ID  int64
+	Tag string
+}
+
 // OfflinePage is one page of changes.
 type OfflinePage struct {
 	// Cursor continues after this page.
@@ -78,8 +88,8 @@ type OfflinePage struct {
 	// Scope is the OfflineScope of this moment. The locations of an
 	// account that left it get no removals of their own.
 	Scope Scope
-	// Accounts are the accounts of Scope with their folders.
-	Accounts []OfflineAccount
+	// Accounts are the accounts of Scope.
+	Accounts []OfflineAccountTag
 	// Locations are the changed locations in their present state, by ID.
 	Locations []OfflineLocation
 	// Removed are the IDs of the locations that are gone.
@@ -104,8 +114,26 @@ var errSetBack = errors.New("the cursor is ahead of the database")
 // cursor starts: the page has no entries, its cursor is the present end of
 // the log, and the device walks its accounts after it. ErrNotFound for a
 // device that is not the user's; ErrResyncRequired for a cursor that
-// cannot be continued.
+// cannot be continued. A page that would load too much (WithReadLimit) is
+// read again with fewer entries, down to one. If even the locations of one
+// entry are too many, the answer is ErrResyncRequired: the walk reads them in
+// pages, and the device goes on after it.
 func (f *OfflineFeed) Changes(ctx context.Context, userID, deviceID int64, cursor string) (OfflinePage, error) {
+	var page OfflinePage
+	err := InPages(ctx, f.pageSize, func(size int) error {
+		g := *f
+		g.pageSize, g.scanLimit = size, max(1, f.scanLimit*size/f.pageSize)
+		var err error
+		page, err = g.changes(ctx, userID, deviceID, cursor)
+		return err
+	})
+	if cursor != "" && mustShorten(ctx, err) {
+		return OfflinePage{}, ErrResyncRequired
+	}
+	return page, err
+}
+
+func (f *OfflineFeed) changes(ctx context.Context, userID, deviceID int64, cursor string) (OfflinePage, error) {
 	var page OfflinePage
 	var epoch pgtype.UUID
 	var next feedPosition
@@ -125,18 +153,20 @@ func (f *OfflineFeed) Changes(ctx context.Context, userID, deviceID int64, curso
 		if page.Scope, err = offlineScope(ctx, q, userID); err != nil {
 			return err
 		}
-		if page.Accounts, err = offlineAccounts(ctx, q, page.Scope, page.Scope); err != nil {
-			return err
-		}
 		if cursor == "" {
 			next = feedPosition{xid: feed.OldestOpen}
-			return nil
+		} else {
+			from, err := f.checkCursor(cursor, deviceID, row, feed)
+			if err != nil {
+				return err
+			}
+			if next, err = f.readPage(ctx, q, &page, userID, row.Annotates, from, feed); err != nil {
+				return err
+			}
 		}
-		from, err := f.checkCursor(cursor, deviceID, row, feed)
-		if err != nil {
-			return err
-		}
-		next, err = f.readPage(ctx, q, &page, userID, row.Annotates, from, feed)
+		// Last, so that a page that is too large does not read all folders
+		// for nothing.
+		page.Accounts, err = f.accountTags(ctx, q, userID, page.Scope)
 		return err
 	})
 	if errors.Is(err, errSetBack) {
@@ -164,6 +194,26 @@ func (f *OfflineFeed) Changes(ctx context.Context, userID, deviceID int64, curso
 		return OfflinePage{}, err
 	}
 	return page, nil
+}
+
+// accountTags names the state of the accounts of an OfflineScope. The folders
+// are read in steps, never all at once.
+func (f *OfflineFeed) accountTags(ctx context.Context, q *db.Queries, userID int64, sc Scope) ([]OfflineAccountTag, error) {
+	out := make([]OfflineAccountTag, len(sc.Accounts))
+	for i, a := range sc.Accounts {
+		out[i].ID = a.ID
+		if f.Tag == nil {
+			continue
+		}
+		var err error
+		out[i].Tag, err = f.Tag(offlineAccount(a), func(fn func(OfflineFolder) error) error {
+			return offlineFolders(ctx, q, userID, a.ID, fn)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // checkCursor returns the cursor's position if it can be continued. The
@@ -483,8 +533,22 @@ type OfflineWalkPage struct {
 // device takes its cursor before the walk: what changes meanwhile comes
 // through Changes. ErrNotFound for an account outside the OfflineScope
 // or a device that is not the user's; ErrResyncRequired for an after value
-// of another epoch, device or account, or one that does not open.
+// of another epoch, device or account, or one that does not open. A page
+// that would load too much (WithReadLimit) is read again with fewer
+// locations, down to one.
 func (f *OfflineFeed) Walk(ctx context.Context, userID, deviceID, accountID int64, after string) (OfflineWalkPage, error) {
+	var page OfflineWalkPage
+	err := InPages(ctx, f.pageSize, func(size int) error {
+		g := *f
+		g.pageSize = size
+		var err error
+		page, err = g.walk(ctx, userID, deviceID, accountID, after)
+		return err
+	})
+	return page, err
+}
+
+func (f *OfflineFeed) walk(ctx context.Context, userID, deviceID, accountID int64, after string) (OfflineWalkPage, error) {
 	var page OfflineWalkPage
 	err := f.s.offlineSnapshot(ctx, func(q *db.Queries) error {
 		sc, err := offlineScope(ctx, q, userID)
