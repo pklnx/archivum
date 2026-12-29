@@ -20,28 +20,30 @@ import (
 //	    AND scope_address_granted(<l>.id, <f>.account_id, <the four arrays>))
 //
 // where <l> is the location joined to the folder <f> in that sub-select
-// (the nearest "JOIN folders <f> ON <f>.id = <l>.folder_id" above). Only
-// ListFolderCounts, which counts per folder, is exempt: an address
-// account gets no folder there (AddressFolderCounts counts it). Every call
-// of scope_address_granted is such an arm or in a query of the allow list.
+// (the nearest "JOIN folders <f> ON <f>.id = <l>.folder_id" above, or the
+// fenced form of queries/text_search.sql). Exempt are ListFolderCounts,
+// which counts per folder (an address account gets no folder there;
+// AddressFolderCounts counts it), and VisibleByFolder and VisibleByPeriod,
+// which take the folders of a grant and only find candidates. Every call of
+// scope_address_granted is such an arm or in a query of the allow list.
 //
 // It also names the copies whose mutation no functional test can see, and
 // fails if one of them is gone, so that the list cannot rot:
-//   - the copies-collapse arms of SearchMessages, SearchThreads (twice) and
-//     CountThreadMatches ("store_id <"): they only choose which store's row
-//     stands for a message; the outer predicate still decides;
+//   - the copies-collapse arm of SearchMessagesPage ("store_id <"): it only
+//     chooses which store's row stands for a message; the outer predicate
+//     still decides;
 //   - the gone arms (g, p; "kind = 'imap'"): a journal location never
 //     passes them, with or without the address arm;
-//   - the attachment arms inside search.sql (af): the outer location
+//   - the attachment arms inside text_search.sql (af): the outer location
 //     EXISTS masks them (attachments.sql is tested directly,
-//     TestAddressAttachmentQueries);
+//     TestAddressAttachmentSnippets);
 //   - the two in ListLocations: the one that finds the locations and the
 //     one on the rows read hide each other's loss; without both,
 //     TestAddressLocationsOnlyGranted fails;
 //   - the six gobd.sql copies: GoBD scopes never hold address accounts.
 //
 // Counter-proofs: (a) delete the address arm of one gone copy of
-// SearchMessages: fails naming search.sql, the query and the line; (b) use
+// SearchMessagesPage: fails naming text_search.sql, the query and the line; (b) use
 // p.id instead of g.id in one gone copy: fails (wrong location alias); (c)
 // add a scope_address_granted call to an unlisted query: fails; (d) delete
 // the arm in GetMessageSummary: fails (also TestAddressScopeExact).
@@ -60,7 +62,8 @@ func TestScopePredicateComplete(t *testing.T) {
 			` AND scope_address_granted\((\w+)\.id, (\w+)\.account_id, ` + arr(style, "scope_address_accounts", "bigint") + `, ` +
 			arr(style, "scope_address_keys", "text") + `, ` + arr(style, "scope_address_from", "timestamptz") + `, ` + arr(style, "scope_address_until", "timestamptz") + `\)\)`)
 	}
-	allowed := []string{"AddressMatches", "AddressFolderCounts"}
+	allowed := []string{"AddressFolderCounts", "VisibleByAddress"}
+	byFolder := []string{"ListFolderCounts", "VisibleByFolder", "VisibleByPeriod"}
 	unobservable := map[string]int{"copies-collapse": 0, "gone": 0, "attachment": 0, "locations": 0, "gobd": 0}
 
 	paths, err := filepath.Glob("queries/*.sql")
@@ -86,9 +89,9 @@ func TestScopePredicateComplete(t *testing.T) {
 			if !folder && !address {
 				continue
 			}
-			if folder && query == "ListFolderCounts" {
+			if folder && slices.Contains(byFolder, query) {
 				if address {
-					t.Errorf("%s: ListFolderCounts names scope_address_granted", where)
+					t.Errorf("%s: %s names scope_address_granted", where, query)
 				}
 				continue
 			}
@@ -113,9 +116,9 @@ func TestScopePredicateComplete(t *testing.T) {
 				continue
 			}
 			loc := ""
-			join := regexp.MustCompile(`JOIN folders ` + f + ` ON ` + f + `\.id = (\w+)\.folder_id`)
+			join := regexp.MustCompile(`JOIN (?:folders ` + f + ` ON ` + f + `\.id = |LATERAL \(SELECT \* FROM folders fx WHERE fx\.id = )(\w+)\.folder_id(?: OFFSET 0\) ` + f + `\b)?`)
 			for j := i; j >= start; j-- {
-				if jm := join.FindStringSubmatch(lines[j]); jm != nil {
+				if jm := join.FindStringSubmatch(lines[j]); jm != nil && (strings.Contains(jm[0], " ON ") || strings.HasSuffix(jm[0], ") "+f)) {
 					loc = jm[1]
 					break
 				}
@@ -130,25 +133,25 @@ func TestScopePredicateComplete(t *testing.T) {
 				unobservable["gobd"]++
 			case query == "ListLocations":
 				unobservable["locations"]++
-			case filepath.Base(p) == "search.sql" && (f == "gf" || f == "pf"):
+			case query == "SearchMessagesPage" && (f == "gf" || f == "pf"):
 				unobservable["gone"]++
-			case filepath.Base(p) == "search.sql" && f == "af":
+			case query == "SearchMessagesPage" && f == "af":
 				unobservable["attachment"]++
-			case filepath.Base(p) == "search.sql" && i > 1 && regexp.MustCompile(`\.store_id < \w\.store_id`).MatchString(lines[i-2]+lines[i-1]):
+			case query == "SearchMessagesPage" && i > 1 && regexp.MustCompile(`\.store_id < \w\.store_id`).MatchString(lines[i-2]+lines[i-1]):
 				unobservable["copies-collapse"]++
 			}
 		}
 	}
 	// The copies no functional test can observe, by kind; fewer means one
 	// is gone (or no longer recognised) and the list needs a look.
-	for kind, want := range map[string]int{"copies-collapse": 4, "gone": 12, "attachment": 4, "locations": 2, "gobd": 6} {
+	for kind, want := range map[string]int{"copies-collapse": 1, "gone": 4, "attachment": 1, "locations": 2, "gobd": 6} {
 		if unobservable[kind] != want {
 			t.Errorf("%d %s copies, want %d: update the list of copies no functional test observes", unobservable[kind], kind, want)
 		}
 	}
-	// search.sql 28, conversations.sql 1, attachments.sql 2, audit.sql 1,
-	// gobd.sql 6, annotations.sql 1.
-	if arms != 39 {
-		t.Errorf("%d location predicates with the address arm, want 39", arms)
+	// search.sql 4, text_search.sql 26, conversations.sql 1,
+	// attachments.sql 1, audit.sql 1, gobd.sql 6, annotations.sql 1.
+	if arms != 40 {
+		t.Errorf("%d location predicates with the address arm, want 40", arms)
 	}
 }

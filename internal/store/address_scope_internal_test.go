@@ -62,8 +62,8 @@ func TestScopeAddressAccountFolders(t *testing.T) {
 	check("Restrict, no folders named", sc.Restrict(nil, nil, nil), true)
 	check("Restrict, all folders", sc.Restrict(map[int64][]int64{7: nil, 9: nil}, nil, nil), true)
 	check("Restrict, folders named", sc.Restrict(map[int64][]int64{7: {11, 12}}, nil, nil), true)
-	if !sc.Only(7).onlyAddress() || sc.onlyAddress() || !sc.hasAddress() || sc.Own().hasAddress() {
-		t.Error("onlyAddress or hasAddress wrong")
+	if !sc.hasAddress() || sc.Own().hasAddress() {
+		t.Error("hasAddress wrong")
 	}
 	if all, _, _ := sc.folderParams(); !slices.Equal(all, []int64{9}) {
 		t.Errorf("own account: %v", all)

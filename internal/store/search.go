@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -105,30 +106,35 @@ func (s *Store) SearchMessages(ctx context.Context, f SearchFilter) ([]MessageSu
 	if empty, err := s.threadEmpty(ctx, f.Scope, p); err != nil || empty {
 		return []MessageSummary{}, err
 	}
-	rows, err := s.q.SearchMessages(ctx, p)
+	page, err := s.textPage(ctx, f.Scope, p, false)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]MessageSummary, 0, len(rows))
-	var byAttachment []string
-	bodies := newSealedSnippets(p.Query)
-	for _, r := range rows {
+	return s.summaries(ctx, p, page)
+}
+
+// summaries turns the rows of a page into list entries: it opens sealed
+// rows (#22) and adds the snippets of a query.
+func (s *Store) summaries(ctx context.Context, p db.SearchMessagesPageParams, page textRows) ([]MessageSummary, error) {
+	out := make([]MessageSummary, 0, len(page.rows))
+	bodies := newSealedSnippets(page.preview)
+	for _, r := range page.rows {
 		m := MessageSummary{
 			SHA256: r.Sha256, Size: r.Size, Subject: deref(r.Subject), From: deref(r.FromAddr),
 			SentAt: r.SentAt, SortAt: derefTime(r.SortAt), Snippet: r.Snippet, HasAttachment: r.HasAttachment, Gone: r.Gone,
+		}
+		if r.thread != "" {
+			m.Thread, m.Count = r.thread, max(page.counts[r.thread], 1)
 		}
 		if err := s.openSummary(&m, p.Query, r.CryptVersion, r.StoreID, r.SealedMeta); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
-		if !r.TextMatch {
-			byAttachment = append(byAttachment, r.Sha256)
-		}
 		if err := s.sealedBody(bodies, len(out)-1, r.CryptVersion, r.StoreID, r.Sha256, r.SealedBody); err != nil {
 			return nil, err
 		}
 	}
-	if err := s.attachmentSnippets(ctx, p, byAttachment, out, bodies); err != nil {
+	if err := s.matchedAttachments(page.attachments, out, bodies); err != nil {
 		return nil, err
 	}
 	return out, bodies.apply(ctx, s, out)
@@ -142,23 +148,25 @@ type holdHit struct {
 }
 
 // holdPage is SearchMessages for hold matching (pklnx/archivum#95): the
-// same filter, with the attachment and envelope matches of s.searchParams,
-// but no snippet, no sealed summary and no attachment snippets, which a
-// hold never reads.
-func (s *Store) holdPage(ctx context.Context, f SearchFilter) ([]holdHit, error) {
+// same filter, but no snippet, no sealed summary and no attachment
+// snippets, which a hold never reads. more is false when these are the
+// last matches. A filter with a text reads all its candidates again for
+// every page, so the pages are large (holdMatchPage).
+func (s *Store) holdPage(ctx context.Context, f SearchFilter) (page []holdHit, more bool, err error) {
 	p, err := s.searchParams(ctx, f)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rows, err := s.q.SearchMessages(ctx, p)
+	p.RowLimit = int32(holdMatchPage) //nolint:gosec // small
+	found, err := s.textPage(ctx, f.Scope, p, false)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	out := make([]holdHit, len(rows))
-	for i, r := range rows {
-		out[i] = holdHit{SHA256: r.Sha256, SortAt: derefTime(r.SortAt)}
+	page = make([]holdHit, len(found.rows))
+	for i, r := range found.rows {
+		page[i] = holdHit{SHA256: r.Sha256, SortAt: derefTime(r.SortAt)}
 	}
-	return out, nil
+	return page, len(page) >= int(p.RowLimit), nil
 }
 
 // SearchThreads lists one row per thread, newest first: the newest message
@@ -172,58 +180,28 @@ func (s *Store) SearchThreads(ctx context.Context, f SearchFilter) ([]MessageSum
 	if empty, err := s.threadEmpty(ctx, f.Scope, p); err != nil || empty {
 		return []MessageSummary{}, err
 	}
-	rows, err := s.q.SearchThreads(ctx, db.SearchThreadsParams(p))
-	if err != nil || len(rows) == 0 {
-		return []MessageSummary{}, err
-	}
-	keys := make([]string, 0, len(rows))
-	for _, r := range rows {
-		keys = append(keys, r.ThreadKey)
-	}
-	counts, err := s.q.CountThreadMatches(ctx, db.CountThreadMatchesParams{
-		ThreadKeys: keys, Query: p.Query, Pattern: p.Pattern, Accounts: p.Accounts, Folder: p.Folder,
-		ScopeAllFolderAccounts: p.ScopeAllFolderAccounts, ScopeFolderAccounts: p.ScopeFolderAccounts, ScopeFolders: p.ScopeFolders,
-		ScopeAddressAccounts: p.ScopeAddressAccounts, ScopeAddressKeys: p.ScopeAddressKeys, ScopeAddressFrom: p.ScopeAddressFrom, ScopeAddressUntil: p.ScopeAddressUntil,
-		AddressNarrow: p.AddressNarrow, AddressShas: p.AddressShas,
-		FromPattern: p.FromPattern, ToPattern: p.ToPattern, ToShas: p.ToShas, ToWalk: p.ToWalk, EnvelopeAccounts: p.EnvelopeAccounts,
-		AttShas: p.AttShas, AttWalk: p.AttWalk,
-		AttachmentPattern: p.AttachmentPattern,
-		HasAttachment:     p.HasAttachment, Thread: p.Thread, After: p.After, Before: p.Before,
-		// The token arms of sealed rows (#22).
-		QueryTokens: p.QueryTokens, QueryKeyTokens: p.QueryKeyTokens, TokenKeys: p.TokenKeys, PatternTokens: p.PatternTokens,
-		FromTokens: p.FromTokens, ToTokens: p.ToTokens, EnvelopeTokens: p.EnvelopeTokens, AttachmentTokens: p.AttachmentTokens,
-	})
+	page, err := s.textPage(ctx, f.Scope, p, true)
 	if err != nil {
 		return nil, err
 	}
-	count := make(map[string]int64, len(counts))
-	for _, c := range counts {
-		count[c.ThreadKey] = c.Matches
+	return s.summaries(ctx, p, page)
+}
+
+// threadRow is a row of a page of threads as a listRow.
+func threadRow(r db.SearchThreadsPageRow) listRow {
+	return listRow{thread: r.ThreadKey, SearchMessagesPageRow: db.SearchMessagesPageRow{
+		Sha256: r.Sha256, Size: r.Size, Subject: r.Subject, FromAddr: r.FromAddr, SentAt: r.SentAt, SortAt: r.SortAt,
+		HasAttachment: r.HasAttachment, StoreID: r.StoreID, CryptVersion: r.CryptVersion, SealedMeta: r.SealedMeta, SealedBody: r.SealedBody,
+		Snippet: r.Snippet, Gone: r.Gone, TextMatch: r.TextMatch,
+	}}
+}
+
+func threadKeys(rows []listRow) []string {
+	keys := make([]string, len(rows))
+	for i, r := range rows {
+		keys[i] = r.thread
 	}
-	out := make([]MessageSummary, 0, len(rows))
-	var byAttachment []string
-	bodies := newSealedSnippets(p.Query)
-	for _, r := range rows {
-		m := MessageSummary{
-			SHA256: r.Sha256, Size: r.Size, Subject: deref(r.Subject), From: deref(r.FromAddr),
-			SentAt: r.SentAt, SortAt: derefTime(r.SortAt), Snippet: r.Snippet, HasAttachment: r.HasAttachment, Gone: r.Gone,
-			Thread: r.ThreadKey, Count: max(count[r.ThreadKey], 1),
-		}
-		if err := s.openSummary(&m, p.Query, r.CryptVersion, r.StoreID, r.SealedMeta); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-		if !r.TextMatch {
-			byAttachment = append(byAttachment, r.Sha256)
-		}
-		if err := s.sealedBody(bodies, len(out)-1, r.CryptVersion, r.StoreID, r.Sha256, r.SealedBody); err != nil {
-			return nil, err
-		}
-	}
-	if err := s.attachmentSnippets(ctx, p, byAttachment, out, bodies); err != nil {
-		return nil, err
-	}
-	return out, bodies.apply(ctx, s, out)
+	return keys
 }
 
 // openSummary shows a sealed list row (#22) as its plaintext form:
@@ -243,23 +221,13 @@ func (s *Store) openSummary(m *MessageSummary, query *string, version int16, sto
 	return nil
 }
 
-// attachmentSnippets sets MatchedAttachment and the snippet of the rows
-// whose hashes are in shas: the rows that matched the query by an
-// attachment only. A row whose attachment is gone meanwhile keeps the start
-// of its body. A sealed attachment text (#22) is opened here, and its
-// snippet made with the bodies' (sealedSnippets).
-func (s *Store) attachmentSnippets(ctx context.Context, p db.SearchMessagesParams, shas []string, rows []MessageSummary, sealed *sealedSnippets) error {
-	if p.Query == nil || len(shas) == 0 {
+// matchedAttachments sets MatchedAttachment and the snippet of the rows
+// that matched the query by an attachment only (found). A sealed
+// attachment text (#22) is opened here, and its snippet made with the
+// bodies' (sealedSnippets).
+func (s *Store) matchedAttachments(found []db.AttachmentSnippetsRow, rows []MessageSummary, sealed *sealedSnippets) error {
+	if len(found) == 0 {
 		return nil
-	}
-	found, err := s.q.AttachmentSnippets(ctx, db.AttachmentSnippetsParams{
-		Query: *p.Query, Shas: shas, Accounts: p.Accounts,
-		ScopeAllFolderAccounts: p.ScopeAllFolderAccounts, ScopeFolderAccounts: p.ScopeFolderAccounts, ScopeFolders: p.ScopeFolders, ScopeAfter: p.After, ScopeBefore: p.Before,
-		ScopeAddressAccounts: p.ScopeAddressAccounts, ScopeAddressKeys: p.ScopeAddressKeys, ScopeAddressFrom: p.ScopeAddressFrom, ScopeAddressUntil: p.ScopeAddressUntil,
-		QueryTokens: p.QueryTokens, QueryKeyTokens: p.QueryKeyTokens, TokenKeys: p.TokenKeys,
-	})
-	if err != nil {
-		return fmt.Errorf("attachment snippets: %w", err)
 	}
 	// The query's text hashes lose CHAR(64)'s padding, which only short
 	// test hashes have.
@@ -286,57 +254,29 @@ func (s *Store) attachmentSnippets(ctx context.Context, p db.SearchMessagesParam
 	return nil
 }
 
-// maxEnvelopeMatches is how many messages a to: filter may match by their
-// envelopes for the search to take them as a list; with more, it checks
-// the envelopes of each message it walks. A variable for tests.
-var maxEnvelopeMatches = 5000
-
-// searchParams turns a filter into query parameters. The envelope
-// recipients of a to: filter are resolved first (see EnvelopeMatches).
-func (s *Store) searchParams(ctx context.Context, f SearchFilter) (db.SearchMessagesParams, error) {
+// searchParams turns a filter into query parameters, those of the address
+// arm (#128) and the token arms (#22) included.
+func (s *Store) searchParams(ctx context.Context, f SearchFilter) (db.SearchMessagesPageParams, error) {
 	p := searchParams(f)
-	// Access by address (#128): the address arm's parameters, and the
-	// narrowing of a scope of only address accounts.
-	if err := s.addressNarrow(ctx, f.Scope, &p); err != nil {
+	ap, err := s.addressParams(f.Scope)
+	if err != nil {
 		return p, err
 	}
+	p.ScopeAddressAccounts, p.ScopeAddressKeys, p.ScopeAddressFrom, p.ScopeAddressUntil = ap.accounts, ap.keys, ap.from, ap.until
 	if !f.plainArms {
 		if err := s.searchTokens(ctx, &p, f); err != nil {
 			return p, err
 		}
-	}
-	if err := s.attachmentMatches(ctx, &p); err != nil {
-		return p, err
-	}
-	if p.ToPattern == nil {
-		return p, nil
-	}
-	p.ToShas = []string{}
-	// Without an own smtp account in the scope the viewer has no
-	// envelopes; looking would only scan other users' matches.
-	if len(p.EnvelopeAccounts) == 0 {
-		return p, nil
-	}
-	shas, err := s.q.EnvelopeMatches(ctx, db.EnvelopeMatchesParams{
-		Pattern: *p.ToPattern, Tokens: p.EnvelopeTokens, EnvelopeAccounts: p.EnvelopeAccounts, RowLimit: int32(maxEnvelopeMatches) + 1, //nolint:gosec // small
-	})
-	if err != nil {
-		return p, err
-	}
-	if len(shas) > maxEnvelopeMatches {
-		p.ToWalk, p.ToShas = true, nil
-	} else {
-		p.ToShas = append(p.ToShas, shas...)
 	}
 	return p, nil
 }
 
 // The scope's folders go into every location predicate, and its period
 // narrows After and Before (#393).
-func searchParams(f SearchFilter) db.SearchMessagesParams {
+func searchParams(f SearchFilter) db.SearchMessagesPageParams {
 	all, folderAccounts, folders := f.Scope.folderParams()
 	after, before := f.Scope.clampPeriod(f.After, f.Before)
-	p := db.SearchMessagesParams{
+	p := db.SearchMessagesPageParams{
 		Accounts: f.Scope.ids(), EnvelopeAccounts: f.Scope.envelopeIDs(), Folder: nonEmpty(f.Folder),
 		ScopeAllFolderAccounts: all, ScopeFolderAccounts: folderAccounts, ScopeFolders: folders,
 		FromPattern: likePattern(f.From), ToPattern: likePattern(f.To), AttachmentPattern: likePattern(f.Attachment),
@@ -466,7 +406,7 @@ var hashKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // (pklnx/archivum#262). Both questions are always asked, so that a hash
 // nobody has and one only others have take the same path. It only skips a
 // list that would be empty; otherwise the list decides what is shown.
-func (s *Store) threadEmpty(ctx context.Context, sc Scope, p db.SearchMessagesParams) (bool, error) {
+func (s *Store) threadEmpty(ctx context.Context, sc Scope, p db.SearchMessagesPageParams) (bool, error) {
 	if p.Thread == nil || !hashKey.MatchString(*p.Thread) {
 		return false, nil
 	}
@@ -770,8 +710,8 @@ type Unindexed struct {
 func (u Unindexed) Key() MessageKey { return MessageKey{Store: u.Store, SHA256: u.SHA256} }
 
 // ListUnindexed returns up to limit copies below IndexVersion whose key
-// (hash, store) sorts after the given one. Passing the last key of each
-// batch walks the table once; every copy of a hash is returned (#35).
+// (store, hash) sorts after the given one. Passing the last key of each
+// batch walks the table once, store by store; every copy of a hash is returned (#35).
 func (s *Store) ListUnindexed(ctx context.Context, after MessageKey, limit int) ([]Unindexed, error) {
 	rows, err := s.q.ListUnindexed(ctx, db.ListUnindexedParams{
 		IndexVersion: IndexVersion, After: after.SHA256, AfterStore: after.Store, RowLimit: int32(min(max(limit, 1), 10000)), //nolint:gosec // clamped
@@ -800,7 +740,9 @@ type Indexed struct {
 
 // SetIndexData stores extracted index data for a batch of messages in one
 // transaction and returns how many rows it updated. Rows that a newer
-// version already extracted stay as they are. Each row keeps its form
+// version already extracted stay as they are. The rows are locked by hash,
+// then store, like those of a deletion batch, whatever the order of batch,
+// so the two cannot deadlock. Each row keeps its form
 // (#22): it is locked FOR NO KEY UPDATE, after the accounts of the
 // batch's account stores (FOR KEY SHARE, the order a purge takes), and a
 // sealed row's index data is sealed again with its tokens and tags, its
@@ -816,6 +758,9 @@ func (s *Store) SetIndexData(ctx context.Context, batch []Indexed) (int, error) 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.q.WithTx(tx)
+	batch = slices.SortedFunc(slices.Values(batch), func(a, b Indexed) int {
+		return cmp.Or(cmp.Compare(a.SHA256, b.SHA256), cmp.Compare(a.Store, b.Store))
+	})
 	stores := make([]int64, 0, len(batch))
 	for _, m := range batch {
 		if !slices.Contains(stores, m.Store) {

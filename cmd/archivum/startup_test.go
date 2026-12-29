@@ -209,6 +209,74 @@ func TestStartUpgrade(t *testing.T) {
 	}
 }
 
+// TestMigrateSaysSpace: before the migration that builds the search indexes,
+// `migrate` says how much disk space it needs, in whole GB rounded up; not
+// for an archive without messages, and not again afterwards.
+//
+// Counter-proofs, each fails: round down; say it without the check for 0.
+func TestMigrateSaysSpace(t *testing.T) {
+	st, _ := storetest.NewWithURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
+	defer cancel()
+	migrate := func() string {
+		t.Helper()
+		var out strings.Builder
+		if err := applyMigrations(ctx, st, &config.Config{}, func(line string) { out.WriteString(line + "\n") }); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	down := func() {
+		t.Helper()
+		for {
+			m, err := st.MigrateDown(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(m, "00065_search_keys.sql") {
+				return
+			}
+		}
+	}
+	const line = "This migration needs about "
+	down()
+	if out := migrate(); strings.Contains(out, line) || !strings.Contains(out, "applied 00065_search_keys.sql") {
+		t.Errorf("without messages:\n%s", out)
+	}
+
+	u, err := st.CreateUser(ctx, "u", "h", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &store.Account{Kind: store.KindImport, Name: "a", OwnerID: &u.ID}
+	if err := st.CreateAccount(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	f, err := st.GetOrCreateFolder(ctx, a.ID, "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := store.MessageMeta{SHA256: strings.Repeat("ab", 32), Size: 1, StoredPath: "x"}
+	if _, err := st.SaveBatch(ctx, f.ID, 1, []store.MessageMeta{meta}, []store.Location{{FolderID: f.ID, UID: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	down()
+	space, err := st.SearchMigrationSpace(ctx)
+	if err != nil || space <= 0 {
+		t.Fatalf("space: %d %v", space, err)
+	}
+	gb := 1
+	for int64(gb)*1024*1024*1024 < space {
+		gb++
+	}
+	if out, want := migrate(), fmt.Sprintf("%s%d GB of free disk space on the database server.\n", line, gb); !strings.HasPrefix(out, want) {
+		t.Errorf("migrate said:\n%swant first:\n%s", out, want)
+	}
+	if out := migrate(); out != "database schema is up to date\n" {
+		t.Errorf("a second time:\n%s", out)
+	}
+}
+
 // TestStartAhead (#396): a database a newer version migrated is refused
 // with exit code 4, with or without start-up migrations, and the message
 // names both versions; status only warns.

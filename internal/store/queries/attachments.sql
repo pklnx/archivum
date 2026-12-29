@@ -94,63 +94,30 @@ WHERE m.has_attachment
       SELECT 1 FROM jobs j
       WHERE j.kind = 'attachment_text' AND j.key = message_job_key(m.store_id, m.sha256) AND j.state = 'failed');
 
--- name: AttachmentMatches :many
--- Messages with an attachment whose text matches the query, found in one
--- of the scope's accounts through a location of the same copy (#35) that
--- shows it, up to row_limit; uses attachment_texts_search_idx, and for
--- sealed texts (#22) attachment_texts_tokens_idx.
-SELECT DISTINCT a.message_sha256::text
-FROM attachment_texts a
--- Only rows with text: an empty one would match any negation (-draft). A
--- sealed text has text only with status ok or truncated, and matches by
--- the query's tokens under its content key, as in the filters of
--- search.sql.
-WHERE (a.crypt_version = 0 AND a.body_text IS NOT NULL
-       AND a.search @@ (websearch_to_tsquery('simple', @query::text) ||
-                        websearch_to_tsquery('german', @query::text) ||
-                        websearch_to_tsquery('english', @query::text))
-       OR a.crypt_version > 0 AND a.status IN ('ok', 'truncated')
-       AND a.tokens @@ sqlc.narg(query_tokens)::text::tsquery
-       AND a.tokens @@ (sqlc.narg(query_key_tokens)::text[])[array_position(sqlc.narg(token_keys)::smallint[], a.crypt_key_id)]::tsquery)
-  -- Only through a location of the scope that shows the message's
-  -- attachment text (attachment_text_ok, #539).
-  AND EXISTS (
-      SELECT 1 FROM message_locations l
-      JOIN folders f ON f.id = l.folder_id
-      WHERE l.message_sha256 = a.message_sha256 AND l.store_id = a.store_id AND l.attachment_text_ok
-        AND f.account_id = ANY (@accounts::bigint[])
-        AND (f.account_id = ANY (@scope_all_folder_accounts::bigint[]) OR scope_folder_granted(f.account_id, f.id, @scope_folder_accounts::bigint[], @scope_folders::bigint[]) OR f.account_id = ANY (@scope_address_accounts::bigint[]) AND scope_address_granted(l.id, f.account_id, @scope_address_accounts::bigint[], @scope_address_keys::text[], @scope_address_from::timestamptz[], @scope_address_until::timestamptz[])))
-  -- The scope's period (#393), checked only when it has one.
-  AND (sqlc.narg(scope_after)::timestamptz IS NULL AND sqlc.narg(scope_before)::timestamptz IS NULL
-       OR EXISTS (SELECT 1 FROM messages pm WHERE pm.sha256 = a.message_sha256 AND pm.store_id = a.store_id
-                    AND (sqlc.narg(scope_after)::timestamptz IS NULL OR pm.sort_at >= sqlc.narg(scope_after)::timestamptz)
-                    AND (sqlc.narg(scope_before)::timestamptz IS NULL OR pm.sort_at < sqlc.narg(scope_before)::timestamptz)))
-LIMIT @row_limit;
-
 -- name: AttachmentSnippets :many
 -- For listed messages that matched by an attachment only: the matching
 -- attachment with the lowest part index, and a snippet of its text marked
 -- like the body snippets of SearchMessages. Only attachments of a copy
 -- (#35) found in one of the scope's accounts through a location of that
--- copy that shows it. Each hash is looked up on its own through the
--- primary key, and the snippet is made for one attachment per message. A
+-- copy that shows it. Runs in textPage's transaction; each hash is looked
+-- up on its own, only in the reader's row_stores, and the snippet is made for one attachment per message. A
 -- sealed text (#22) comes with its sealed value instead: Go opens it and
--- makes the snippet (Headlines) and the file name from it.
+-- makes the snippet (Headlines) and the file name from it. query finds the
+-- attachment; the snippet is made as TextSnippets says.
 SELECT s.sha::text AS sha256, a.part_index, a.filename,
-       (CASE WHEN a.crypt_version = 0 THEN
-            ts_headline('german', a.body_text,
-                websearch_to_tsquery('simple', @query::text) ||
-                websearch_to_tsquery('german', @query::text) ||
-                websearch_to_tsquery('english', @query::text),
+       (CASE WHEN a.crypt_version > 0 THEN ''
+             WHEN clock_timestamp() - statement_timestamp() < sqlc.arg(budget_ms)::bigint * interval '1 ms' THEN
+            ts_headline('german', regexp_replace(replace(a.body_text, '<!--', '<! --'), '([!-~]{255}[!-~]{255})(?=[!-~])', '\1 ', 'g'),
+                sqlc.arg(preview)::text::tsquery,
                 'MaxFragments=1, MaxWords=30, MinWords=12, StartSel=' || chr(57344) || ', StopSel=' || chr(57345))
-        ELSE '' END)::text AS snippet,
+        ELSE left(a.body_text, 240) END)::text AS snippet,
        a.store_id, a.crypt_version, a.sealed
 FROM unnest(@shas::bpchar[]) AS s (sha)
 CROSS JOIN LATERAL (
     SELECT ax.part_index, ax.filename, ax.body_text, ax.store_id, ax.crypt_version, ax.sealed
     FROM attachment_texts ax
-    WHERE ax.message_sha256 = s.sha
-      -- Only rows with text, as in AttachmentMatches.
+    WHERE ax.message_sha256 = s.sha AND ax.store_id = ANY (@row_stores::bigint[])
+      -- Only rows with text: an empty one would match any negation (-draft).
       AND (ax.crypt_version = 0 AND ax.body_text IS NOT NULL
            AND ax.search @@ (websearch_to_tsquery('simple', @query::text) ||
                              websearch_to_tsquery('german', @query::text) ||
@@ -161,9 +128,9 @@ CROSS JOIN LATERAL (
       -- Only through a location of the scope that shows this copy's
       -- attachment text (attachment_text_ok, #539).
       AND EXISTS (
-          SELECT 1 FROM message_locations l
-          JOIN folders f ON f.id = l.folder_id
-          WHERE l.message_sha256 = ax.message_sha256 AND l.store_id = ax.store_id AND l.attachment_text_ok
+          SELECT 1 FROM (SELECT * FROM message_locations x WHERE x.message_sha256 = ax.message_sha256 AND x.store_id = ax.store_id OFFSET 0) l
+          CROSS JOIN LATERAL (SELECT * FROM folders fx WHERE fx.id = l.folder_id OFFSET 0) f
+          WHERE l.attachment_text_ok
             AND f.account_id = ANY (@accounts::bigint[])
             AND (f.account_id = ANY (@scope_all_folder_accounts::bigint[]) OR scope_folder_granted(f.account_id, f.id, @scope_folder_accounts::bigint[], @scope_folders::bigint[]) OR f.account_id = ANY (@scope_address_accounts::bigint[]) AND scope_address_granted(l.id, f.account_id, @scope_address_accounts::bigint[], @scope_address_keys::text[], @scope_address_from::timestamptz[], @scope_address_until::timestamptz[])))
     ORDER BY ax.part_index, ax.store_id
@@ -171,8 +138,9 @@ CROSS JOIN LATERAL (
 WHERE true
   -- The scope's period (#393), checked only when it has one.
   AND (sqlc.narg(scope_after)::timestamptz IS NULL AND sqlc.narg(scope_before)::timestamptz IS NULL
-       OR EXISTS (SELECT 1 FROM messages pm WHERE pm.sha256 = s.sha
-                    AND (sqlc.narg(scope_after)::timestamptz IS NULL OR pm.sort_at >= sqlc.narg(scope_after)::timestamptz)
+       OR EXISTS (SELECT 1 FROM (SELECT DISTINCT pl.store_id FROM message_locations pl WHERE pl.message_sha256 = s.sha AND pl.store_id = ANY (@row_stores::bigint[]) OFFSET 0) st
+                  CROSS JOIN LATERAL (SELECT p.sort_at FROM messages p WHERE p.sha256 = s.sha AND p.store_id = st.store_id OFFSET 0) pm
+                  WHERE (sqlc.narg(scope_after)::timestamptz IS NULL OR pm.sort_at >= sqlc.narg(scope_after)::timestamptz)
                     AND (sqlc.narg(scope_before)::timestamptz IS NULL OR pm.sort_at < sqlc.narg(scope_before)::timestamptz)))
 ORDER BY 1;
 

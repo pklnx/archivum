@@ -3,9 +3,11 @@ package store_test
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -224,18 +226,14 @@ type recordedRow struct{}
 
 func (recordedRow) Scan(...any) error { return errRecorded }
 
-// byHash is a lookup of messages by their hash through an index: the
-// primary key or the covering index messages_sha_size_idx (00041), which
-// the planner treats alike.
-const byHash = "Index Cond: (sha256 = ANY ("
+// messageIndex finds the indexes of messages in a plan.
+var messageIndex = regexp.MustCompile(`\bmessages_[a-z_]+(_idx|_pkey)\b|\bmessages_pkey\b`)
 
-// The filters and reindex use their indexes on an archive of 50,000
-// messages, a quarter of them with attachments. The plans
-// are those of the generated query with the given parameters.
-// sealedIndex stands for a partial index of the sealed rows of messages
-// (#22): messages_tokens_idx or messages_crypt_key_idx.
-const sealedIndex = "a partial index of sealed rows"
-
+// The lists and searches and reindex use their indexes on an archive of
+// 50,000 messages, a quarter of them with attachments. The plans are those
+// of the statements with the given parameters. Counter-proof of the searches: drop the OFFSET 0
+// fence of the message arm of TextCandidates and the plan walks
+// messages_sort_idx; drop messages_keys_idx.
 func TestSearchFilterPlans(t *testing.T) {
 	st, url := storetest.NewWithURL(t)
 	ctx := context.Background()
@@ -261,6 +259,9 @@ FROM generate_series(1, 50000) i;
 INSERT INTO message_locations (message_sha256, folder_id, uidvalidity, uid)
 SELECT encode(sha256(i::text::bytea), 'hex'), (SELECT id FROM folders), 1, i FROM generate_series(1, 50000) i;
 UPDATE message_locations SET gone_at = now() WHERE uid % 1000 = 0;
+-- Two folders with old mail only, one with more than maxAddressMatches.
+INSERT INTO folders (account_id, name, uidvalidity) SELECT a.id, n, 1 FROM accounts a, unnest(ARRAY['Rare', 'Old']) n;
+UPDATE message_locations l SET folder_id = f.id FROM folders f WHERE f.name = 'Rare' AND l.uid <= 10 OR f.name = 'Old' AND l.uid BETWEEN 11 AND 21000;
 INSERT INTO accounts (name, host, port, tls_mode, username, password_enc, owner_id, kind)
 VALUES ('j', '', 0, 'none', '', '\x00', (SELECT id FROM users), 'smtp');
 INSERT INTO folders (account_id, name, uidvalidity) SELECT id, 'INBOX', 1 FROM accounts WHERE kind = 'smtp';
@@ -321,7 +322,7 @@ ANALYZE;`
 	// And with the reader's shared account restricted to its folder, as
 	// an auditor's scope is (#393).
 	var folder int64
-	if err := conn.QueryRow(ctx, `SELECT f.id FROM folders f JOIN accounts a ON a.id = f.account_id WHERE a.name = 'a'`).Scan(&folder); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT f.id FROM folders f JOIN accounts a ON a.id = f.account_id WHERE a.name = 'a' AND f.name = 'INBOX'`).Scan(&folder); err != nil {
 		t.Fatal(err)
 	}
 	shared := scopes[1].sc.Shared()
@@ -329,63 +330,7 @@ ANALYZE;`
 		name string
 		sc   store.Scope
 	}{"restricted", shared.Restrict(map[int64][]int64{shared.Accounts[0].ID: {folder}}, nil, nil)})
-	str := func(s string) *string { return &s }
 
-	cases := []struct {
-		name  string
-		p     db.SearchMessagesParams
-		index string
-		also  []string
-		// threads explains SearchThreads instead of SearchMessages.
-		threads bool
-		// noSeqScan explains with sequential and plain index scans off: on
-		// this small seed the planner reads a query's OR with a Seq Scan or
-		// walks messages_sort_idx (as before #390), so the case shows that
-		// every arm of the OR can use an index (a BitmapOr).
-		noSeqScan bool
-	}{
-		// The main lists: the per-row gone flag looks up each row's
-		// locations instead of reading them all (#310).
-		{name: "list", index: "message_locations_sha_idx"},
-		{name: "threads", index: "message_locations_sha_idx", threads: true},
-		// to: on To and Cc, or on the envelope matches found first by
-		// EnvelopeMatches: both arms through an index of messages.
-		{"to", db.SearchMessagesParams{ToPattern: str("%finanzamt%"), ToShas: []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}},
-			"messages_rcpt_trgm_idx", []string{byHash}, false, false},
-		// With too many envelope matches it checks the envelopes of each
-		// message it walks, through their keys.
-		{"to walk", db.SearchMessagesParams{ToPattern: str("%example.com%"), ToWalk: true}, "messages_sort_idx",
-			[]string{"message_locations_sha_idx", "envelopes_pkey"}, false, false},
-		{"attachment", db.SearchMessagesParams{AttachmentPattern: str("%rechnung-4200%"), HasAttachment: true}, "messages_attachment_trgm_idx", nil, false, false},
-		{"has attachment", db.SearchMessagesParams{HasAttachment: true}, "messages_attachment_sort_idx", nil, false, false},
-		// A query: the full-text index, and the attachment matches found
-		// first by AttachmentMatches through the primary key (#390).
-		{"query", db.SearchMessagesParams{Query: str("Zahlungsziel"), Pattern: str("%Zahlungsziel%"), AttShas: []string{}},
-			"messages_search_idx", []string{"BitmapOr"}, false, true},
-		{"query with attachment matches", db.SearchMessagesParams{Query: str("Zahlungsziel"), Pattern: str("%Zahlungsziel%"),
-			AttShas: []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}}, "messages_search_idx", []string{"BitmapOr", byHash}, false, true},
-		// With too many attachment matches it checks the attachments of each
-		// message it walks, through their key.
-		{"attachment walk", db.SearchMessagesParams{Query: str("Rechnung"), Pattern: str("%Rechnung%"), AttWalk: true}, "messages_sort_idx",
-			[]string{"attachment_texts_pkey"}, false, false},
-		// Only in the archive: starts from the few gone locations instead of
-		// checking every message.
-		{"gone", db.SearchMessagesParams{Gone: true}, "message_locations_gone_idx", nil, false, false},
-		// With the token arms of an encrypted account in the scope (#22):
-		// each arm of the OR still uses an index, the token arms a partial
-		// index of the sealed rows (sealedIndex: this seed has none, so
-		// the planner may read the smallest of them).
-		{"query with tokens", db.SearchMessagesParams{Query: str("Zahlungsziel"), Pattern: str("%Zahlungsziel%"), AttShas: []string{},
-			QueryTokens: str("'aaaaaaaaaaaaa'"), QueryKeyTokens: []string{"'aaaaaaaaaaaaa'"}, TokenKeys: []int16{1},
-			PatternTokens: str("('bbbbbbbbbbbbb' | 'ccccccccccccc')")},
-			"messages_search_idx", []string{"BitmapOr", sealedIndex}, false, true},
-		{"from with tokens", db.SearchMessagesParams{FromPattern: str("%sender42@%"), FromTokens: str("('aaaaaaaaaaaaa' & 'bbbbbbbbbbbbb')")},
-			"messages_from_trgm_idx", []string{sealedIndex}, false, true},
-		{"attachment with tokens", db.SearchMessagesParams{AttachmentPattern: str("%rechnung-4200%"), HasAttachment: true,
-			AttachmentTokens: str("'aaaaaaaaaaaaa'")}, "messages_attachment_trgm_idx", []string{sealedIndex}, false, true},
-		{"to with tokens", db.SearchMessagesParams{ToPattern: str("%finanzamt%"), ToTokens: str("'aaaaaaaaaaaaa'"), ToShas: []string{strings.Repeat("a", 64)}},
-			"messages_rcpt_trgm_idx", []string{sealedIndex, byHash}, false, true},
-	}
 	explain := func(t *testing.T, rec *explainer) string {
 		t.Helper()
 		rows, err := conn.Query(ctx, "EXPLAIN "+rec.sql, rec.args...)
@@ -398,92 +343,143 @@ ANALYZE;`
 		}
 		return strings.Join(lines, "\n")
 	}
-	for _, scope := range scopes {
-		for _, c := range cases {
-			t.Run(scope.name+"/"+c.name, func(t *testing.T) {
-				c.p.Accounts, c.p.EnvelopeAccounts, c.p.RowLimit = store.ScopeIDs(scope.sc), store.ScopeEnvelopeIDs(scope.sc), 51
-				c.p.ScopeAllFolderAccounts, c.p.ScopeFolderAccounts, c.p.ScopeFolders = store.ScopeFolderParams(scope.sc)
-				var rec explainer
-				var err error
-				if c.threads {
-					_, err = db.New(&rec).SearchThreads(ctx, db.SearchThreadsParams(c.p))
-				} else {
-					_, err = db.New(&rec).SearchMessages(ctx, c.p)
-				}
-				if !errors.Is(err, errRecorded) {
-					t.Fatalf("record: %v", err)
-				}
-				if c.noSeqScan {
-					if _, err := conn.Exec(ctx, "SET enable_seqscan = off; SET enable_indexscan = off"); err != nil {
-						t.Fatal(err)
-					}
-					defer func() { _, _ = conn.Exec(ctx, "RESET enable_seqscan; RESET enable_indexscan") }()
-				}
-				plan := explain(t, &rec)
-				if !strings.Contains(plan, c.index) {
-					t.Errorf("plan does not use %s:\n%s", c.index, plan)
-				}
-				if strings.Contains(plan, "Seq Scan on message_locations") || strings.Contains(plan, "Seq Scan on messages") {
-					t.Errorf("plan reads every location or message:\n%s", plan)
-				}
-				for _, index := range c.also {
-					if index == sealedIndex && (strings.Contains(plan, "messages_tokens_idx") || strings.Contains(plan, "messages_crypt_key_idx")) {
-						continue
-					}
-					if !strings.Contains(plan, index) {
-						t.Errorf("plan does not use %s:\n%s", index, plan)
-					}
-				}
-				if strings.Contains(plan, "Seq Scan on attachment_texts") {
-					t.Errorf("plan reads every attachment text:\n%s", plan)
-				}
-				if strings.HasPrefix(c.name, "to") && strings.Contains(plan, "Seq Scan on envelopes") {
-					t.Errorf("plan reads every envelope:\n%s", plan)
-				}
-			})
+	// The lists and searches: the statements as textPage sends them, with their
+	// arguments, explained in a transaction with the settings it sent. No
+	// text reaches any index but those of the search keys, and every lookup
+	// by hash goes through the key it is for. Counter-proof, fails: LocalList
+	// for a search with a text too; has_attachment alone in ScopeNewest.
+	t.Run("lists", func(t *testing.T) {
+		type sent struct {
+			sql  string
+			args []any
 		}
-	}
-
-	// Finding the envelope matches of a to: filter uses their trigram index,
-	// and with the tokens of sealed envelopes (#22) a partial index of
-	// those (this seed has none).
-	t.Run("envelope matches", func(t *testing.T) {
-		for _, tokens := range []*string{nil, str("'aaaaaaaaaaaaa'")} {
-			var rec explainer
-			p := db.EnvelopeMatchesParams{Pattern: "%bcc4200@%", Tokens: tokens, EnvelopeAccounts: store.ScopeEnvelopeIDs(scopes[0].sc), RowLimit: 5001}
-			if _, err := db.New(&rec).EnvelopeMatches(ctx, p); !errors.Is(err, errRecorded) {
-				t.Fatalf("record: %v", err)
-			}
-			plan := explain(t, &rec)
-			if !strings.Contains(plan, "envelopes_rcpt_trgm_idx") || strings.Contains(plan, "Seq Scan on envelopes") ||
-				tokens != nil && !strings.Contains(plan, "envelopes_rcpt_tokens_idx") && !strings.Contains(plan, "envelopes_crypt_key_idx") {
-				t.Errorf("plan does not use envelopes_rcpt_trgm_idx (and a partial index of sealed envelopes):\n%s", plan)
-			}
+		var mu sync.Mutex
+		var got []sent
+		traced, err := store.Open(ctx, url, store.WithQueryStartArgsHook(func(sql string, args []any) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, sent{sql, args})
+		}))
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-
-	// Finding the attachment matches of a query uses their full-text index.
-	t.Run("attachment matches", func(t *testing.T) {
-		var rec explainer
+		defer traced.Close()
 		var word string
 		if err := conn.QueryRow(ctx, `SELECT substr(message_sha256, 1, 12) FROM attachment_texts LIMIT 1`).Scan(&word); err != nil {
 			t.Fatal(err)
 		}
-		for _, tokens := range []*string{nil, str("'aaaaaaaaaaaaa'")} {
-			p := db.AttachmentMatchesParams{Query: word, Accounts: store.ScopeIDs(scopes[0].sc), RowLimit: 5001}
-			if tokens != nil {
-				// With the tokens of sealed texts (#22): a partial index of
-				// those too (this seed has none).
-				p.QueryTokens, p.QueryKeyTokens, p.TokenKeys = tokens, []string{*tokens}, []int16{1}
+		if _, err := conn.Exec(ctx, `UPDATE message_locations SET attachment_text_ok = true WHERE message_sha256 LIKE $1 || '%'`, word); err != nil {
+			t.Fatal(err)
+		}
+		uses := map[string][]string{
+			"TextCandidates":         {"messages_keys_idx"},
+			"GoneCandidates":         {"message_locations_gone_idx"},
+			"ScopeNewest":            {"messages_store_sort_idx"},
+			"SearchMessagesPage":     {"sha_idx on message_locations"},
+			"SearchThreadsPage":      {"sha_idx on message_locations", "messages_thread_idx"},
+			"CountThreadPageMatches": {"sha_idx on message_locations", "messages_thread_idx"},
+			"AttachmentSnippets":     {"attachment_texts_pkey"},
+			"VisibleByFolder":        {"message_locations_folder"},
+			"FolderSizes":            {"message_locations_folder"},
+			"FolderMessages":         {"message_locations_folder"},
+			"SearchStores":           {"store_holdings_search_idx"},
+		}
+		seen := map[string]bool{}
+		hour := func(h int) *time.Time {
+			at := time.Date(2021, 3, 1, h, 0, 0, 0, time.UTC)
+			return &at
+		}
+		check := func(filters []store.SearchFilter) {
+			for _, scope := range scopes {
+				for _, f := range filters {
+					for _, threads := range []bool{false, true} {
+						f.Scope, f.Limit = scope.sc, 51
+						got = nil
+						search := traced.SearchMessages
+						if threads {
+							search = traced.SearchThreads
+						}
+						if _, err := search(ctx, f); err != nil {
+							t.Fatal(err)
+						}
+						tx, err := conn.Begin(ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, q := range got {
+							name, _, _ := strings.Cut(strings.TrimPrefix(q.sql, "-- name: "), " ")
+							if name == "LocalSearch" || name == "LocalList" {
+								if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
+									t.Fatal(err)
+								}
+							}
+							want, ok := uses[name]
+							if !ok {
+								continue
+							}
+							seen[name] = true
+							plan := explain(t, &explainer{sql: q.sql, args: q.args})
+							if name == "ScopeNewest" && f.Thread != "" {
+								want = []string{"messages_thread_idx"}
+							}
+							if name == "TextCandidates" {
+								// Switched off, a scan is still taken where the
+								// planner finds no other.
+								if strings.Contains(plan, "Disabled: true") {
+									t.Errorf("%s, %+v, threads %v: a scan of %s is switched off:\n%s", scope.name, f, threads, name, plan)
+								}
+								if f.Query != "" {
+									want = append(slices.Clone(want), "attachment_texts_keys_idx")
+								}
+								if f.To != "" && len(store.ScopeEnvelopeIDs(scope.sc)) > 0 {
+									want = append(slices.Clone(want), "envelopes_keys_idx")
+								}
+							}
+							for _, index := range want {
+								if !strings.Contains(plan, index) {
+									t.Errorf("%s, %+v, threads %v: %s does not use %s:\n%s", scope.name, f, threads, name, index, plan)
+								}
+							}
+							for _, index := range messageIndex.FindAllString(plan, -1) {
+								if !storeIndexes[index] {
+									t.Errorf("%s, %+v, threads %v: %s uses %s, which has no store:\n%s", scope.name, f, threads, name, index, plan)
+								}
+							}
+							for _, index := range []string{"Seq Scan on m", "Seq Scan on attachment_texts", "Seq Scan on envelopes"} {
+								if strings.Contains(plan, index) {
+									t.Errorf("%s, %+v, threads %v: %s uses %s:\n%s", scope.name, f, threads, name, index, plan)
+								}
+							}
+						}
+						if err := tx.Rollback(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 			}
-			p.ScopeAllFolderAccounts, p.ScopeFolderAccounts, p.ScopeFolders = store.ScopeFolderParams(scopes[0].sc)
-			if _, err := db.New(&rec).AttachmentMatches(ctx, p); !errors.Is(err, errRecorded) {
-				t.Fatalf("record: %v", err)
+		}
+		check([]store.SearchFilter{
+			{Query: "Zahlungsziel"}, {Query: "Betreff"}, {Query: word}, {Query: "-Betreff"}, {From: "sender42@"}, {To: "finanzamt"}, {To: "bcc4200@"},
+			{Attachment: "rechnung-4200"}, {Gone: true}, {Query: "Betreff", Gone: true}, {}, {HasAttachment: true}, {Thread: "m4240@x"},
+			{Folder: "Rare"}, {Folder: "Old"},
+		})
+		// Sparse attachments and narrow date bounds still read by store only
+		// (see TestSearchFilterPlans, TestListReadsOwnStoresOnly).
+		attached := func(which string) {
+			if _, err := conn.Exec(ctx, `SET session_replication_role = replica; UPDATE messages SET has_attachment = `+which+` WHERE has_attachment <> `+which+`;
+				RESET session_replication_role; ANALYZE messages`); err != nil {
+				t.Fatal(err)
 			}
-			plan := explain(t, &rec)
-			if !strings.Contains(plan, "attachment_texts_search_idx") || strings.Contains(plan, "Seq Scan on attachment_texts") ||
-				tokens != nil && !strings.Contains(plan, "attachment_texts_tokens_idx") && !strings.Contains(plan, "attachment_texts_crypt_key_idx") {
-				t.Errorf("plan does not use attachment_texts_search_idx (and a partial index of sealed texts):\n%s", plan)
+		}
+		attached(`(coalesce(attachment_names, '') ~ '000')`)
+		check([]store.SearchFilter{
+			{HasAttachment: true}, {HasAttachment: true, Folder: "Old"}, {HasAttachment: true, After: hour(0), Before: hour(8)}, {HasAttachment: true, Query: "Betreff"},
+			{After: hour(0), Before: hour(8)}, {After: hour(0), Before: hour(8), Query: "Betreff"},
+		})
+		attached(`(attachment_names IS NOT NULL)`)
+		for name := range uses {
+			if !seen[name] {
+				t.Errorf("no search sent %s", name)
 			}
 		}
 	})
@@ -527,8 +523,8 @@ ANALYZE;`
 		}
 	})
 
-	// Each reindex batch seeks to its start in the primary key instead of
-	// reading from the first row again. Right after the upgrade, every row
+	// Each reindex batch seeks to its start in the index by store and hash
+	// instead of reading from the first row again. Right after the upgrade, every row
 	// is pending.
 	t.Run("reindex batch", func(t *testing.T) {
 		if _, err := conn.Exec(ctx, `UPDATE messages SET index_version = 0; ANALYZE messages`); err != nil {
@@ -539,9 +535,9 @@ ANALYZE;`
 		if _, err := db.New(&rec).ListUnindexed(ctx, p); !errors.Is(err, errRecorded) {
 			t.Fatalf("record: %v", err)
 		}
-		// The cursor is the whole key (#35), the primary key's order.
-		if plan := explain(t, &rec); !strings.Contains(plan, "Index Cond: (ROW(sha256, store_id) >") {
-			t.Errorf("plan does not seek in the primary key:\n%s", plan)
+		// The cursor is the whole key (#35), store by store.
+		if plan := explain(t, &rec); !strings.Contains(plan, "Index Cond: (ROW(store_id, sha256) >") {
+			t.Errorf("plan does not seek by store and hash:\n%s", plan)
 		}
 	})
 }

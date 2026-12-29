@@ -625,36 +625,3 @@ func (s *Store) CountAttachmentPending(ctx context.Context) (int64, error) {
 func (s *Store) CountFailedJobsWithCode(ctx context.Context, kind, code string) (int64, error) {
 	return s.q.CountFailedJobsWithCode(ctx, db.CountFailedJobsWithCodeParams{Kind: kind, Code: code})
 }
-
-// maxAttachmentMatches is how many messages a query may match by their
-// attachments for the search to take them as a list; with more, it checks
-// the attachments of each message it walks. A variable for tests.
-var maxAttachmentMatches = 5000
-
-// attachmentMatches fills the attachment arm of a query: the messages of
-// the scope whose attachment text matches, or the walk when there are too
-// many.
-func (s *Store) attachmentMatches(ctx context.Context, p *db.SearchMessagesParams) error {
-	if p.Query == nil {
-		return nil
-	}
-	p.AttShas = []string{}
-	if len(p.Accounts) == 0 {
-		return nil
-	}
-	shas, err := s.q.AttachmentMatches(ctx, db.AttachmentMatchesParams{
-		Query: *p.Query, Accounts: p.Accounts, RowLimit: int32(maxAttachmentMatches) + 1, //nolint:gosec // small
-		QueryTokens: p.QueryTokens, QueryKeyTokens: p.QueryKeyTokens, TokenKeys: p.TokenKeys,
-		ScopeAllFolderAccounts: p.ScopeAllFolderAccounts, ScopeFolderAccounts: p.ScopeFolderAccounts, ScopeFolders: p.ScopeFolders, ScopeAfter: p.After, ScopeBefore: p.Before,
-		ScopeAddressAccounts: p.ScopeAddressAccounts, ScopeAddressKeys: p.ScopeAddressKeys, ScopeAddressFrom: p.ScopeAddressFrom, ScopeAddressUntil: p.ScopeAddressUntil,
-	})
-	if err != nil {
-		return fmt.Errorf("attachment matches: %w", err)
-	}
-	if len(shas) > maxAttachmentMatches {
-		p.AttWalk, p.AttShas = true, nil
-	} else {
-		p.AttShas = append(p.AttShas, shas...)
-	}
-	return nil
-}

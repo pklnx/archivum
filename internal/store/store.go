@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"path"
 	"sync/atomic"
 	"time"
 
@@ -225,6 +226,46 @@ func (s *Store) Migrate(ctx context.Context) ([]string, error) {
 	})
 	return applied, err
 }
+
+// searchMigration builds the indexes of the search per message store.
+const searchMigration = "00065_search_keys.sql"
+
+// SearchMigrationSpace estimates the free disk space, in bytes, that the
+// next Migrate needs for the search indexes per message store: 0 when they
+// are built already, or in an archive without messages. The indexes, the
+// rows rewritten and the sort files grow with the text of the mail, so the
+// estimate comes from the size of the four tables the migration fills; on
+// top of it comes the write-ahead log the server keeps (max_wal_size).
+func (s *Store) SearchMigrationSpace(ctx context.Context) (int64, error) {
+	states, err := s.MigrationStatus(ctx)
+	if err != nil {
+		return 0, err
+	}
+	first := true
+	for _, m := range states {
+		if path.Base(m.Path) == searchMigration && m.Applied {
+			return 0, nil
+		}
+		first = first && !m.Applied
+	}
+	if first {
+		return 0, nil // an empty database
+	}
+	var size *int64
+	// The tables of an old schema: not all of them exist in every version.
+	err = s.pool.QueryRow(ctx, `SELECT sum(pg_table_size(to_regclass(t)))::bigint * $1 / 100 + pg_size_bytes(current_setting('max_wal_size'))
+		FROM unnest(ARRAY['messages', 'attachment_texts', 'store_holdings', 'envelopes']) t
+		WHERE EXISTS (SELECT 1 FROM messages)`, searchMigrationFactor).Scan(&size)
+	if err != nil || size == nil {
+		return 0, err
+	}
+	return *size, nil
+}
+
+// searchMigrationFactor is how much the database grows at most during the
+// migration, in percent of the size of those tables: the highest value
+// measured with 250,000 messages, rounded up to the next 10.
+const searchMigrationFactor = 90
 
 // MigrateDown rolls back the most recently applied migration. This usually
 // drops data. It returns the migration that was rolled back. It runs under

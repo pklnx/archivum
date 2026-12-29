@@ -165,6 +165,31 @@ messages shown they see only that way, and that check goes through all copies
 of these messages. So how long such answers take can depend on mail in other
 accounts.
 
+Since 1.17.0, searches and lists of messages use indexes in which the mail of
+each message store is kept apart. How long they take does not depend on
+whether a searched word, sender, recipient or attachment name occurs in stores
+the reader cannot open. What can still show in the time:
+
+- **Shared stores.** The accounts of a group with
+  [deduplication](../guide/users.md#deduplication) share one store. A search
+  there takes longer if a colleague's mail contains the word. This also holds
+  for an account that has left such a group, until its separation is finished.
+- **Accounts read in part.** In an account that is open to an auditor only by
+  folder or period, or to a reader only through access by address, a search
+  looks only at the messages the reader may open, as long as these are at most
+  20,000 in all such accounts together. With more, it searches the whole
+  stores of these accounts, and the time can show whether a word occurs in
+  messages the reader may not open: for an auditor in other mail of the same
+  owner, for access by address in the journal mail of colleagues.
+- **Access by address.** Finding the messages of an address takes longer the
+  more often that address occurs in other accounts.
+- **Mail from before the message stores** that several accounts still share:
+  until the storage split has given each its own copy, and for good if the
+  message's file is missing.
+- **Amounts.** How much mail the archive holds and has just received, how much
+  mail lies in the other folders of an account that is open to an auditor only
+  by folder and period, and how busy the server is.
+
 Every user belongs to exactly one customer group, and every account to its
 owner's group. An account's owner shares it only with a user of the same
 group, one user at a time, and only for reading. A share request answers the

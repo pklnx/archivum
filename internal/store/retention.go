@@ -524,9 +524,9 @@ func (s *Store) LegalHoldScope(ctx context.Context, id int64) (HoldScope, error)
 	return HoldScope{OwnerID: r.OwnerID, AccountID: r.AccountID, GroupID: r.GroupID}, nil
 }
 
-// holdMatchPage is how many search results are stored at a time. A
-// variable for tests.
-var holdMatchPage = 500
+// holdMatchPage is how many search results are stored at a time. A variable
+// for tests.
+var holdMatchPage = maxCandidates
 
 // MatchLegalHolds stores, for every active filter hold, the messages its
 // filter finds now, and returns how many were new. Matches are only ever
@@ -782,7 +782,7 @@ func (s *Store) matchHold(ctx context.Context, holdID int64, sc Scope, f HoldFil
 	sf.noSummary = true
 	var added int64
 	for {
-		page, err := s.holdPage(ctx, sf)
+		page, more, err := s.holdPage(ctx, sf)
 		if err != nil {
 			return added, err
 		}
@@ -798,7 +798,7 @@ func (s *Store) matchHold(ctx context.Context, holdID int64, sc Scope, f HoldFil
 		if err != nil {
 			return added, err
 		}
-		if len(page) < holdMatchPage {
+		if !more {
 			return added, nil
 		}
 		last := page[len(page)-1]

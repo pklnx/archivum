@@ -293,8 +293,8 @@ func (s *Store) DeleteBatch(ctx context.Context, runID int64, keys []MessageKey,
 	return deleted, kept, err
 }
 
-// FinishDeletionRun marks a confirmed run done and requests a usage
-// snapshot (requestUsageRefresh).
+// FinishDeletionRun marks a confirmed run done, requests a usage snapshot
+// (requestUsageRefresh) and queues the split if it has work.
 func (s *Store) FinishDeletionRun(ctx context.Context, id int64) error {
 	return s.inTx(ctx, func(q *db.Queries) error {
 		n, err := q.FinishDeletionRun(ctx, id)
@@ -306,6 +306,10 @@ func (s *Store) FinishDeletionRun(ctx context.Context, id int64) error {
 		}
 		// The groups' figures drop only at a snapshot.
 		if err := requestUsageRefresh(ctx, q); err != nil {
+			return err
+		}
+		// It can leave a row that several stores held to one of them.
+		if err := queueSplitIfPending(ctx, q); err != nil {
 			return err
 		}
 		if e := auditFrom(ctx); e != nil {

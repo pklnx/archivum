@@ -128,10 +128,12 @@ func toSummary(m store.MessageSummary) summaryJSON {
 	return j
 }
 
-// maxFilterLen is the maximum length in characters of the from, to and
-// attachment filters; maxThreadLen the maximum length in bytes of a thread
-// key.
+// maxQueryLen is the maximum length in characters of a search text: parsing
+// one long stretch without blanks takes time that grows with its square.
+// maxFilterLen is that of the from, to and attachment filters; maxThreadLen
+// the maximum length in bytes of a thread key.
 const (
+	maxQueryLen  = 1000
 	maxFilterLen = 200
 	maxThreadLen = 2000
 )
@@ -153,6 +155,10 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		grouped = true
 	default:
 		s.fail(w, r, http.StatusBadRequest, `group must be "1" or "0"`, nil)
+		return
+	}
+	if utf8.RuneCountInString(f.Query) > maxQueryLen {
+		s.fail(w, r, http.StatusBadRequest, fmt.Sprintf("q must be at most %d characters", maxQueryLen), nil)
 		return
 	}
 	for _, name := range []string{"from", "to", "attachment"} {

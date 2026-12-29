@@ -1468,6 +1468,7 @@ there.
 
 | When upgrading from | Run |
 |---|---|
+| A version without separate search indexes per message store (before 1.17.0) | Stop the web server and the worker before upgrading: `docker compose stop web worker`, then `./archivum migrate` and `docker compose up -d web` (`web worker` with the worker on). The migration replaces the search indexes. Until it is done nothing can read or write mail; SMTP senders retry. Measured on PostgreSQL 18 with 2 cores and 4 GB: about 3 minutes for 250,000 messages; expect about 12 minutes for 1,000,000, longer on a slow disk. Keep about 5 GB free on the database's disk per 1,000,000 messages, and 7 GB more if you archive the WAL; `migrate` prints a cautious estimate for your archive before it starts. If the disk fills up, PostgreSQL stops until there is room. The database grows by about 2.7 GB per 1,000,000 messages. If the migration is interrupted, run `./archivum migrate` again before starting the services. From then on each new message writes more WAL: about 0.7 MB in an archive of 250,000 messages and 1.4 MB in one of 1,000,000, instead of 0.1 MB. This matters if you archive the WAL. |
 | A version without deletion records by account and group | Nothing to run. The migration adds a table with the deletion records by account and customer group, fills it from the existing records and adds triggers that keep it. Until it is done, retention runs and purges wait; syncs, deliveries, searches and reads go on. If a retention run or purge is deleting at that moment, syncs and deliveries wait with it. Measured with 1.2 million deleted messages on PostgreSQL 18 with 2 cores, 3 GB and `shared_buffers` of 768 MB (the default is 128 MB), the records in memory: about 4 seconds, 16 seconds with the disk busy with other work. It needs free disk space: about 230 bytes for each account and each group a message was deleted from (505 MB for the 2.2 million rows measured), and while it runs about as much again for the write-ahead log and half of that for temporary files. Rolling it back (`./archivum migrate down`, for development) loses nothing: the next upgrade fills the table again. |
 | A version without tags and notes | Nothing to run. The migration adds a table and reads the change log for offline copies once; syncs, deliveries and deletions wait until it is done: about 3 seconds with 3.2 million log entries on PostgreSQL 18 with 2 cores. Going back means restoring the backup from before the upgrade; tags and notes made since then are lost. |
 | A version that connects to internal IMAP servers (before 1.16.1) | Before the update, if you archive from a mail server with an internal address (own network, NAS, Proton Bridge, Tailscale `100.x`): add its address to `.env`, otherwise its syncs fail from the update on: `ARCHIVUM_IMAP_ALLOWED_NETWORKS=192.168.1.20`. A single address is written as `192.168.1.20`; a range in CIDR form, as `192.168.1.0/24` (not `192.168.1.1-192.168.1.50`, which stops the start). Several entries are separated by commas; host names are not accepted. `./archivum account list` shows each account's server (not the source of a recurring fill). Nothing is lost if you forget it: the account's error names the address; add it, run `docker compose up -d web`, and the next sync fetches what waited. A one-time fill that was running during the update ends as failed and needs **Resume import** with the password. |
@@ -1672,7 +1673,7 @@ The memory of the smallest target is split like this:
 | Share | Budget | Basis |
 |---|---|---|
 | Kernel, Docker, other processes | 512 MiB | reserved |
-| PostgreSQL (its processes, not the page cache) | 1024 MiB | the defaults of the `postgres:18` image: `shared_buffers` 128 MiB, about 15 connections (web server, worker and CLI) of 10-20 MiB each, `work_mem` 4 MiB per sort, autovacuum; about 550 MiB, with headroom for index maintenance |
+| PostgreSQL (its processes, not the page cache) | 1024 MiB | the defaults of the `postgres:18` image: `shared_buffers` 128 MiB, about 15 connections (web server, worker and CLI) of 10-20 MiB each, `work_mem` 4 MiB per sort (a search uses up to 32 MiB), autovacuum; about 550 MiB, with headroom for index maintenance |
 | Web server without jobs | 768 MiB | syncs, fills, SMTP, the web UI |
 | Background jobs (one worker plus OCR, in the web server or separate) | 768 MiB | the `mem_limit` of the worker service, below |
 | Page cache | 1024 MiB, not reserved | everything not used; search indexes are read from it |
@@ -1910,7 +1911,9 @@ message first keeps the original. Groups that wait for their
 group, so after the upgrade the split copies only messages that several
 groups hold; a group's later choice "off" lets it copy the messages several
 of the group's accounts hold. A [separation](./users.md#separate-storage)
-moves or copies the messages of one account.
+moves or copies the messages of one account. A shared copy that a single
+store holds is not copied: the split records that it belongs to that store,
+so that searches find it there.
 
 - **Figures.** Every copy counts for its store's group. A group that waits
   or deduplicates keeps its figure: it counted the shared copy before. The
@@ -1931,7 +1934,8 @@ moves or copies the messages of one account.
   afresh at once, from their first message; a split that has not ended
   keeps the copies it counted. Without it, a separation looks again after
   its next pause; the split, which ends after skipping a file, looks again
-  only at the next start of `serve` or `worker`. Messages with an open
+  at the next start of `serve` or `worker` and after the next purge or
+  deletion run. Messages with an open
   deletion run, a queued attachment extraction or a scan being recognised
   at that moment wait for it (a recognition whose process died holds a
   message for about a minute at most, also with OCR off): nothing is copied for them, and the job walks over them again after a pause, 5

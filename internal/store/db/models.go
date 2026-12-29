@@ -151,6 +151,7 @@ type AttachmentText struct {
 	Sealed        []byte
 	Tokens        interface{}
 	OcrVersion    int16
+	SearchStore   *int64
 }
 
 type Attestation struct {
@@ -398,6 +399,7 @@ type Envelope struct {
 	RcptTokens   interface{}
 	AddrKeys     []string
 	Revision     int32
+	AccountID    int64
 }
 
 type Folder struct {
@@ -521,6 +523,7 @@ type Message struct {
 	InReplyToTag    *string
 	ReferenceTags   []string
 	ThreadTag       *string
+	SearchStore     *int64
 }
 
 type MessageAnnotation struct {
@@ -796,10 +799,11 @@ type StorageUsageGroup struct {
 }
 
 type StoreHolding struct {
-	StoreID    int64
-	Sha256     string
-	RowStoreID int64
-	Locations  int32
+	StoreID     int64
+	Sha256      string
+	RowStoreID  int64
+	Locations   int32
+	SearchStore int64
 }
 
 type StoreSeparation struct {

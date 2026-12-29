@@ -24,15 +24,15 @@ func (w *folderWorld) sharedRow(analyzed bool) {
 	w.t.Helper()
 	w.exec(`SET session_replication_role = replica`)
 	w.exec(`INSERT INTO message_stores (id, account_id) SELECT i, 100000 + i FROM generate_series(1000000, 1000600) i`)
-	w.exec(`INSERT INTO store_holdings SELECT 1000000 + i % 600, encode(sha256(('held' || i)::bytea), 'hex'), 0, 1 FROM generate_series(1, 20000) i`)
+	w.exec(`INSERT INTO store_holdings SELECT 1000000 + i % 600, encode(sha256(('held' || i)::bytea), 'hex'), 0, 1, 0 FROM generate_series(1, 20000) i`)
 	if analyzed {
 		w.exec(`ANALYZE store_holdings`)
 	}
 	w.exec(`INSERT INTO messages (sha256, store_id, size, stored_path, created_at) VALUES ($1, 0, 1, 'x', '2001-01-01')`, namedHash("shared"))
 	// Its retention is over, so that its locations can be removed.
 	w.exec(`INSERT INTO retention_rules (account_id, years) VALUES ($1, 1)`, w.ids["own1"])
-	w.exec(`INSERT INTO store_holdings SELECT 1000000 + i, $1, 0, 5 FROM generate_series(1, 500) i`, namedHash("shared"))
-	w.exec(`INSERT INTO store_holdings VALUES ($1, $2, 0, 2)`, w.stores["own1"], namedHash("shared"))
+	w.exec(`INSERT INTO store_holdings SELECT 1000000 + i, $1, 0, 5, 0 FROM generate_series(1, 500) i`, namedHash("shared"))
+	w.exec(`INSERT INTO store_holdings VALUES ($1, $2, 0, 2, 0)`, w.stores["own1"], namedHash("shared"))
 	w.exec(`INSERT INTO message_locations (message_sha256, store_id, folder_id, uidvalidity, uid) VALUES ($1, 0, $2, 99, 1)`, namedHash("shared"), w.folder)
 	w.exec(`RESET session_replication_role`)
 }
@@ -122,8 +122,8 @@ func TestStoreHoldingsReadOwnOnly(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			w := newFolderWorld(t, c)
 			w.exec(`SET session_replication_role = replica`)
-			w.exec(`INSERT INTO store_holdings SELECT i, encode(sha256(('held' || n)::bytea), 'hex'), 0, 1 FROM generate_series(1000001, 1000040) i, generate_series(1, 1000) n`)
-			w.exec(`INSERT INTO store_holdings SELECT $1, encode(sha256(('held' || n)::bytea), 'hex'), 0, 1 FROM generate_series(1, 20) n`, w.stores["own1"])
+			w.exec(`INSERT INTO store_holdings SELECT i, encode(sha256(('held' || n)::bytea), 'hex'), 0, 1, 0 FROM generate_series(1000001, 1000040) i, generate_series(1, 1000) n`)
+			w.exec(`INSERT INTO store_holdings SELECT $1, encode(sha256(('held' || n)::bytea), 'hex'), 0, 1, 0 FROM generate_series(1, 20) n`, w.stores["own1"])
 			w.exec(`RESET session_replication_role`)
 			if c.analyzed {
 				w.exec(`ANALYZE store_holdings`)

@@ -929,6 +929,59 @@ func TestChoiceOffSplits(t *testing.T) {
 	}
 }
 
+// TestSearchStoreSplit: when a group's store is retired, the split also
+// gives the rows with one holder to it (search_store), so that nothing is
+// pending, and a later run assigns a row that has lost its other holder
+// since. TestSplitQueuedAtEnd shows what queues that run.
+//
+// Counter-proof, fails: leave AssignSearchStore out of split.
+func TestSearchStoreSplit(t *testing.T) {
+	e, _ := waitingTwo(t)
+	def, err := e.st.GetGroupByName(e.ctx, "Default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := func() []string {
+		return e.strings(`SELECT m.sha256 || ' ' || coalesce(a.name, '-') FROM messages m LEFT JOIN accounts a ON a.store_id = coalesce(m.search_store, m.store_id) ORDER BY 1`)
+	}
+	want := func(rows ...string) []string {
+		out := []string{}
+		for _, r := range rows {
+			name, account, _ := strings.Cut(r, " ")
+			out = append(out, e.shas[name]+" "+account)
+		}
+		slices.Sort(out)
+		return out
+	}
+	settled := func(what string, rows ...string) {
+		t.Helper()
+		if got := owners(); !slices.Equal(got, want(rows...)) {
+			t.Fatalf("%s: rows %v, want %v", what, got, want(rows...))
+		}
+		if pending, err := e.st.SplitPending(e.ctx); err != nil || pending {
+			t.Fatalf("%s: pending %v %v", what, pending, err)
+		}
+	}
+	e.exec(`UPDATE jobs SET state = 'done', finished_at = now() WHERE kind = 'store_split'`)
+	if err := e.st.ChooseGroupDeduplicate(store.WithAudit(e.ctx, store.TargetedEntry(store.ActorCLI, "group.deduplicate")), def.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	e.runJobs()
+	settled("off", "m1 alice", "m1 ben", "m2 alice")
+
+	// The split skips m3 (its file is missing), so alice and ben still
+	// share its row when alice's account goes.
+	e.exec(`UPDATE messages SET search_store = NULL WHERE sha256 = $1 AND search_store IS NOT NULL`, e.shas["m2"])
+	if pending, err := e.st.SplitPending(e.ctx); err != nil || !pending {
+		t.Fatalf("a row with one holder is not assigned, pending %v %v", pending, err)
+	}
+	if n, err := e.st.EnqueueJobs(e.ctx, []store.NewJob{store.SplitJob()}, true); err != nil || n != 1 {
+		t.Fatalf("queue: %d %v", n, err)
+	}
+	e.runJobs()
+	settled("one holder", "m1 alice", "m1 ben", "m2 alice")
+}
+
 // guideEstimate is the estimate query of the operations guide (the SQL
 // block after "<!-- split-estimate -->").
 func guideEstimate(t *testing.T) string {

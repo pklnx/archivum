@@ -177,14 +177,6 @@ func TestHoldMatchCost(t *testing.T) {
 	}
 	t.Logf("seeded %d messages (%d attachment texts) in %v", n, wantAttachment, time.Since(seed).Round(time.Second))
 	t.Logf("expected held: %q %d, %q %d", holdBenchFrequent, wantFrequent, holdBenchAttachment, wantAttachment)
-	// maxAttachmentMatches (attachments.go) is 5000: above it, the search
-	// checks the attachments of each row it walks (att_walk).
-	for _, w := range []struct {
-		word string
-		n    int64
-	}{{holdBenchFrequent, 0}, {holdBenchAttachment, wantAttachment}} {
-		t.Logf("%q: %d attachment matches, att_walk %v", w.word, w.n, w.n > 5000)
-	}
 
 	// The split: the time from the previous statement's end (or the start
 	// of the matching) to each statement's end, summed by the sqlc name of

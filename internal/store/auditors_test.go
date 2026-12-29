@@ -563,6 +563,13 @@ func TestScopeParamsInEveryQuery(t *testing.T) {
 					if !fields["Accounts"] && !fields["SharedAccounts"] {
 						continue
 					}
+					// These find stores and candidates of a search
+					// (text_search.sql); the page statement has the scope.
+					// Of the folders FoldersByName finds, textSearcher
+					// takes those the reader may open.
+					if ts.Name.Name == "SearchStoresParams" || ts.Name.Name == "FoldersByNameParams" || ts.Name.Name == "GoneCandidatesParams" {
+						continue
+					}
 					checked++
 					period := fields["ScopeAfter"] && fields["ScopeBefore"] || fields["After"] && fields["Before"]
 					if !fields["ScopeAllFolderAccounts"] || !fields["ScopeFolderAccounts"] || !fields["ScopeFolders"] || !period {
@@ -595,13 +602,13 @@ func TestScopeParamsInEveryQuery(t *testing.T) {
 			}
 		}
 	}
-	// SearchMessages, SearchThreads, CountThreadMatches, GetMessageSummary,
-	// ListLocations, ListFolderCounts, ListShareOnlyLocations,
-	// ListConversation, AttachmentMatches, AttachmentSnippets,
+	// GetMessageSummary, ListLocations, ListFolderCounts,
+	// ListShareOnlyLocations, ListConversation, AttachmentSnippets,
+	// SearchMessagesPage, SearchThreadsPage, CountThreadPageMatches,
 	// AuditSubjects, VisibleHashes, and the four GoBD queries (GoBDTotals,
 	// GoBDMessages, GoBDSelectedAmong, GoBDLocations).
-	if checked < 16 {
-		t.Fatalf("checked %d Params structs, want at least 16", checked)
+	if checked < 15 {
+		t.Fatalf("checked %d Params structs, want at least 15", checked)
 	}
 }
 

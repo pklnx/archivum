@@ -93,14 +93,18 @@ func (f *walkFixture) wantJobKeys() []string {
 // the hash alone in ListMessagesAfter (maintenance.sql, "sha256 >
 // @after"), and its walk skips the second copy of a and of b; the same in
 // ListAttachmentTextRepair (attachments.sql), and the repair queues only
-// store 0's copies.
+// store 0's copies; order ListUnindexed by the hash first (messages.sql).
 func TestWalkersReturnEveryCopy(t *testing.T) {
 	f := newWalkFixture(t)
+	checkOrder := func(what string, got, want []store.MessageKey) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("%s walks %v, want %v", what, got, want)
+		}
+	}
 	check := func(what string, got []store.MessageKey) {
 		t.Helper()
-		if !slices.Equal(got, f.want) {
-			t.Errorf("%s walks %v, want %v", what, got, f.want)
-		}
+		checkOrder(what, got, f.want)
 	}
 
 	// verify's row walk.
@@ -116,11 +120,11 @@ func TestWalkersReturnEveryCopy(t *testing.T) {
 		return keys
 	}))
 
-	// reindex.
+	// reindex, store by store.
 	if _, err := f.c.Exec(f.ctx, `UPDATE messages SET index_version = 0`); err != nil {
 		t.Fatal(err)
 	}
-	check("ListUnindexed", walk(t, func(after store.MessageKey) []store.MessageKey {
+	checkOrder("ListUnindexed", walk(t, func(after store.MessageKey) []store.MessageKey {
 		rows, err := f.st.ListUnindexed(f.ctx, after, 1)
 		if err != nil {
 			t.Fatal(err)
@@ -130,7 +134,7 @@ func TestWalkersReturnEveryCopy(t *testing.T) {
 			keys = append(keys, r.Key())
 		}
 		return keys
-	}))
+	}), []store.MessageKey{f.want[0], f.want[2], f.want[1], f.want[3]})
 
 	// A deletion run's candidates.
 	run := f.propose()
@@ -264,5 +268,44 @@ func TestConvertLegacyFillEveryCopy(t *testing.T) {
 	want := []store.MessageKey{storetest.Key(s, h1), store.LegacyKey(h2)}
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("journal locations %v (%v), want %v", got, err, want)
+	}
+}
+
+// TestSetIndexDataLocksByHash: SetIndexData locks the rows of a batch by
+// hash, then store, like a deletion batch, though reindex walks store by
+// store. While another transaction holds the row it locks first, it waits
+// and holds no lock on the other one.
+//
+// Counter-proof: leave out the sort in SetIndexData.
+func TestSetIndexDataLocksByHash(t *testing.T) {
+	f := newWalkFixture(t)
+	if _, err := f.c.Exec(f.ctx, `UPDATE messages SET index_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	first, second := storetest.Key(f.s, hashOf('a')), store.LegacyKey(hashOf('b'))
+	lock := `SELECT 1 FROM messages WHERE sha256 = $1 AND store_id = $2 FOR UPDATE NOWAIT`
+	other, err := connect(t, f.url).Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(f.ctx) }()
+	if _, err := other.Exec(f.ctx, lock, first.SHA256, first.Store); err != nil {
+		t.Fatal(err)
+	}
+	n, done := 0, make(chan error, 1)
+	go func() {
+		var err error
+		n, err = f.st.SetIndexData(f.ctx, []store.Indexed{{SHA256: second.SHA256, Store: second.Store}, {SHA256: first.SHA256, Store: first.Store}})
+		done <- err
+	}()
+	waitForLockWait(t, f.c, done)
+	if _, err := other.Exec(f.ctx, lock, second.SHA256, second.Store); err != nil {
+		t.Errorf("the second row while the first is waited for: %v", err)
+	}
+	if err := other.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || n != 2 {
+		t.Errorf("SetIndexData: %d %v", n, err)
 	}
 }

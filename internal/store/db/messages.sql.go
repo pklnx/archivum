@@ -302,15 +302,15 @@ func (q *Queries) InsertSealedMessage(ctx context.Context, arg InsertSealedMessa
 
 const listUnindexed = `-- name: ListUnindexed :many
 SELECT sha256, store_id, stored_path FROM messages
-WHERE index_version < $1 AND (sha256, store_id) > ($2::bpchar, $3::bigint)
-ORDER BY sha256, store_id
+WHERE index_version < $1 AND (store_id, sha256) > ($2::bigint, $3::bpchar)
+ORDER BY store_id, sha256
 LIMIT $4
 `
 
 type ListUnindexedParams struct {
 	IndexVersion int16
-	After        string
 	AfterStore   int64
+	After        string
 	RowLimit     int32
 }
 
@@ -320,16 +320,17 @@ type ListUnindexedRow struct {
 	StoredPath string
 }
 
-// Messages extracted by an older version, in primary key order after the
-// last one seen (the whole key, so that two copies of a hash in two
-// stores are both returned, #35), so a full pass reads the table once.
-// The bpchar cast lets the primary key index seek to the start of each
-// batch.
+// Messages extracted by an older version, store by store, after the last
+// one seen (the whole key, so that two copies of a hash in two stores are
+// both returned, #35), so a full pass reads the table once. The rows of one
+// store share the pages of the search indexes, so a batch writes far fewer
+// of them than one of all stores. messages_sha_size_idx seeks to the start
+// of each batch, with the bpchar cast.
 func (q *Queries) ListUnindexed(ctx context.Context, arg ListUnindexedParams) ([]ListUnindexedRow, error) {
 	rows, err := q.db.Query(ctx, listUnindexed,
 		arg.IndexVersion,
-		arg.After,
 		arg.AfterStore,
+		arg.After,
 		arg.RowLimit,
 	)
 	if err != nil {

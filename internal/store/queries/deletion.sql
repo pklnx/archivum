@@ -13,7 +13,7 @@ INSERT INTO deletion_runs (created_by) VALUES (sqlc.narg(created_by)) RETURNING 
 -- The period gets a day at each end, because zone names in a Date header
 -- are read as UTC, and a message without a readable Date is inside. The
 -- database trigger (message_locations_retention_guard) still checks the
--- stored matches, a subset of this rule. Reads (search.sql, gobd.sql)
+-- stored matches, a subset of this rule. Reads (text_search.sql, gobd.sql)
 -- follow the matches.
 INSERT INTO deletion_candidates (run_id, store_id, message_sha256, size, retain_until)
 SELECT @run_id::bigint, l.store_id, l.message_sha256, max(m.size),

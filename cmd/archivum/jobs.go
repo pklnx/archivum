@@ -407,7 +407,8 @@ func ocrAtStart(ctx context.Context, st *store.Store, on bool, log *slog.Logger)
 }
 
 // splitAtStart queues the storage split while a row of a retired store
-// has more than one holding (#35, part 3): after the upgrade, after a
+// has more than one holding or is not assigned to its holder for the
+// search (#35, part 3; store.SplitPending): after the upgrade, after a
 // restore of skipped files, after a run that failed. A running or queued
 // split keeps its cursor. It never fails the start.
 func splitAtStart(ctx context.Context, st *store.Store, log *slog.Logger) {
@@ -423,7 +424,7 @@ func splitAtStart(ctx context.Context, st *store.Store, log *slog.Logger) {
 		log.Warn("cannot queue the storage split", "err", err)
 		return
 	}
-	log.Info("storage split: messages shared between message stores are copied in the background")
+	log.Info("storage split: messages in retired message stores are copied or assigned to the store that holds them, in the background")
 }
 
 // startJobs runs the job pool of serve in the background, unless

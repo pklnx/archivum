@@ -342,21 +342,20 @@ type pathRun struct{ paths []bool }
 func (p *pathRun) hook(narrowed bool) { p.paths = append(p.paths, narrowed) }
 
 // TestAddressSearchPaths (plan section 7, B1): SearchMessages,
-// SearchThreads and CountThreadMatches give the same visible sets on
+// SearchThreadsPage and CountThreadPageMatches give the same visible sets on
 // every path: alice (only address accounts: narrowed), ann (the same
-// entries and an own account: walk) and alice with SetMaxAddressMatches(1)
-// (over the limit: walk). Variants and their expected sets: no filter
-// {m1,m2,m4,m7}; quartz {m1}; account o/j {m1,m2,m4} (ann's scope then
-// holds only address accounts too: narrowed); has:attachment {m1}; pages
+// entries and an own account: narrowed too) and alice with
+// SetMaxAddressMatches(1) (over the limit: the index, or without a text the
+// journal by date). Variants and their expected sets: no filter
+// {m1,m2,m4,m7}; quartz {m1}; account o/j {m1,m2,m4}; has:attachment {m1}; pages
 // of one. Grouped, m1's thread shows m1 with a count of 1 although the
 // invisible m9 is newer.
 //
 // Counter-proofs: replace the address arm of the main location filter of
-// SearchMessages by "f.account_id = ANY (scope_address_accounts)": ann and
-// over-limit alice see m3 (narrowed alice does not; hence all three
-// paths); the same in SearchThreads' main filter, and in its newer-match
+// SearchMessagesPage by "f.account_id = ANY (scope_address_accounts)":
+// over-limit alice sees m3 (narrowed, nobody does; hence both paths); the same in SearchThreadsPage's main filter, and in its newer-match
 // check (n): m1's thread is listed with m9 (or a count of 2); the same in
-// CountThreadMatches: the count is 2; make addressNarrow ignore
+// CountThreadPageMatches: the count is 2; make readInPart ignore
 // maxAddressMatches: over-limit alice reports narrowed and the path check
 // fails.
 func TestAddressSearchPaths(t *testing.T) {
@@ -369,22 +368,18 @@ func TestAddressSearchPaths(t *testing.T) {
 		name   string
 		filter func(store.Scope) store.SearchFilter
 		want   []string
-		// annNarrowed: ann's scope narrowed by the variant holds only
-		// address accounts, so she takes the narrowed path.
-		annNarrowed bool
 	}
 	variants := []variant{
-		{"none", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc} }, []string{"m1", "m2", "m4", "m7"}, false},
-		{"quartz", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc, Query: "quartz"} }, []string{"m1"}, false},
-		{"account", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc.Named("o/j")} }, []string{"m1", "m2", "m4"}, true},
-		{"has:attachment", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc, HasAttachment: true} }, []string{"m1"}, false},
+		{"none", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc} }, []string{"m1", "m2", "m4", "m7"}},
+		{"quartz", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc, Query: "quartz"} }, []string{"m1"}},
+		{"account", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc.Named("o/j")} }, []string{"m1", "m2", "m4"}},
+		{"has:attachment", func(sc store.Scope) store.SearchFilter { return store.SearchFilter{Scope: sc, HasAttachment: true} }, []string{"m1"}},
 	}
 	readers := []struct {
-		name     string
-		u        *store.User
-		narrowed bool
-		limit    int
-	}{{"alice", w.alice, true, 0}, {"ann", w.ann, false, 0}, {"alice over the limit", w.alice, false, 1}}
+		name  string
+		u     *store.User
+		limit int
+	}{{"alice", w.alice, 0}, {"ann", w.ann, 0}, {"alice over the limit", w.alice, 1}}
 	for _, r := range readers {
 		if r.limit > 0 {
 			restore := store.SetMaxAddressMatches(r.limit)
@@ -392,7 +387,6 @@ func TestAddressSearchPaths(t *testing.T) {
 		}
 		sc := w.scope(t, r.u)
 		for _, v := range variants {
-			wantPath := r.narrowed || v.annNarrowed && r.limit == 0
 			for _, pageSize := range []int{100, 1} {
 				f := v.filter(sc)
 				run.paths = nil
@@ -400,13 +394,13 @@ func TestAddressSearchPaths(t *testing.T) {
 				if !slices.Equal(got, v.want) {
 					t.Errorf("%s, %s, pages of %d, messages: %v, want %v", r.name, v.name, pageSize, got, v.want)
 				}
-				w.checkPaths(t, run, wantPath, r.name+", "+v.name+", messages")
+				w.checkPaths(t, run, r.limit == 0, r.name+", "+v.name+", messages")
 				run.paths = nil
 				got = w.searchAll(t, f, pageSize, true)
 				if !slices.Equal(got, w.threadsOf(v.want)) {
 					t.Errorf("%s, %s, pages of %d, threads: %v, want %v", r.name, v.name, pageSize, got, w.threadsOf(v.want))
 				}
-				w.checkPaths(t, run, wantPath, r.name+", "+v.name+", threads")
+				w.checkPaths(t, run, r.limit == 0, r.name+", "+v.name+", threads")
 			}
 		}
 		// m1's thread: listed once, as m1, with a count of 1.
@@ -473,23 +467,19 @@ func (w *addrWorld) checkPaths(t *testing.T, run *pathRun, narrowed bool, what s
 	}
 }
 
-// TestAddressAttachmentQueries: AttachmentMatches and AttachmentSnippets,
-// called directly with alice's scope, find m1's attachment (quartz) and
-// never m3's. Counter-proof: replace the address arm in attachments.sql
-// (either query) by "f.account_id = ANY (scope_address_accounts)": m3 is
-// found.
-func TestAddressAttachmentQueries(t *testing.T) {
+// TestAddressAttachmentSnippets: the snippet step, called directly with
+// alice's scope, finds m1's attachment (quartz) and never m3's.
+// Counter-proof: replace the address arm of AttachmentSnippets by
+// "f.account_id = ANY (scope_address_accounts)": m3 is found.
+func TestAddressAttachmentSnippets(t *testing.T) {
 	w := newAddrWorld(t)
 	w.seed(t)
-	matches, snippets, err := w.st.AttachmentQueriesForTest(w.ctx, w.scope(t, w.alice), "quartz", []string{w.sha["m1"], w.sha["m3"]})
+	rows, err := w.st.AttachmentSnippetsOf(w.ctx, w.scope(t, w.alice), "quartz", []string{w.sha["m1"], w.sha["m3"]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := w.names(matches); !slices.Equal(got, []string{"m1"}) {
-		t.Errorf("matches %v, want [m1]", got)
-	}
-	if got := w.names(snippets); !slices.Equal(got, []string{"m1"}) {
-		t.Errorf("snippets %v, want [m1]", got)
+	if rows[0].MatchedAttachment == nil || rows[1].MatchedAttachment != nil {
+		t.Errorf("attachments of m1 %+v and m3 %+v, want only m1's", rows[0].MatchedAttachment, rows[1].MatchedAttachment)
 	}
 }
 

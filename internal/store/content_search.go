@@ -43,6 +43,7 @@ import (
 type tsNode struct {
 	op   tsOp
 	lex  string
+	dist int // of a phrase: N of <N>, 1 for <->
 	a, b *tsNode
 }
 
@@ -129,15 +130,16 @@ func (p *tsParser) phrase() (*tsNode, error) {
 		if end < 0 {
 			return nil, fmt.Errorf("%w at %d", errTSQuery, p.i)
 		}
+		dist := 1
 		if d := p.s[p.i+1 : p.i+end]; d != "-" {
-			if _, err := strconv.Atoi(d); err != nil {
+			if dist, err = strconv.Atoi(d); err != nil {
 				return nil, fmt.Errorf("%w at %d", errTSQuery, p.i)
 			}
 		}
 		p.i += end + 1
 		var b *tsNode
 		if b, err = p.not(); err == nil {
-			n = &tsNode{op: tsPhrase, a: n, b: b}
+			n = &tsNode{op: tsPhrase, dist: dist, a: n, b: b}
 		}
 	}
 	return n, err
@@ -195,12 +197,42 @@ func (p *tsParser) lexeme() (*tsNode, error) {
 	return nil, fmt.Errorf("%w: unterminated lexeme", errTSQuery)
 }
 
+// phraseOp is the operator of a phrase.
+func (n *tsNode) phraseOp() string {
+	if n.dist == 1 {
+		return "<->"
+	}
+	return "<" + strconv.Itoa(n.dist) + ">"
+}
+
 // hasNot reports whether the query negates anything.
 func (n *tsNode) hasNot() bool {
 	if n == nil {
 		return false
 	}
 	return n.op == tsNot || n.a.hasNot() || n.b.hasNot()
+}
+
+// lexemes counts the lexemes of the query.
+func (n *tsNode) lexemes() int {
+	switch {
+	case n == nil:
+		return 0
+	case n.op == tsLexeme:
+		return 1
+	}
+	return n.a.lexemes() + n.b.lexemes()
+}
+
+// branches returns the queries that op joins at the top of n.
+func (n *tsNode) branches(op tsOp) []*tsNode {
+	if n == nil {
+		return nil
+	}
+	if n.op != op {
+		return []*tsNode{n}
+	}
+	return append(n.a.branches(op), n.b.branches(op)...)
 }
 
 // tokenMode says how a query becomes a query over tokens, which have no
@@ -277,9 +309,7 @@ func orNodes(nodes ...*tsNode) *tsNode {
 func (n *tsNode) render(b *strings.Builder, tok func(string) string) {
 	switch n.op {
 	case tsLexeme:
-		b.WriteByte('\'')
-		b.WriteString(tok(n.lex))
-		b.WriteByte('\'')
+		b.WriteString(quoteLexeme(tok(n.lex)))
 	case tsNot:
 		b.WriteString("!")
 		n.a.render(b, tok)
@@ -296,6 +326,13 @@ func (n *tsNode) render(b *strings.Builder, tok func(string) string) {
 	default:
 		panic("tsquery: unrendered node")
 	}
+}
+
+var lexemeEscapes = strings.NewReplacer(`\`, `\\`, "'", "''")
+
+// quoteLexeme writes a lexeme as tsquery's input reads it back.
+func quoteLexeme(l string) string {
+	return "'" + lexemeEscapes.Replace(l) + "'"
 }
 
 // fullTextQuery parses the queries of the three configurations
@@ -391,7 +428,7 @@ func (s *Store) openIndexers(what string) ([]*contentcrypt.Indexer, error) {
 // they stay NULL and only the plaintext arms match. Without the content
 // keys, a search over such an account fails rather than missing its
 // sealed rows.
-func (s *Store) searchTokens(ctx context.Context, p *db.SearchMessagesParams, f SearchFilter) error {
+func (s *Store) searchTokens(ctx context.Context, p *db.SearchMessagesPageParams, f SearchFilter) error {
 	if p.Query == nil && p.FromPattern == nil && p.ToPattern == nil && p.AttachmentPattern == nil || len(p.Accounts) == 0 {
 		return nil
 	}
@@ -452,11 +489,12 @@ func (s *Store) searchTokens(ctx context.Context, p *db.SearchMessagesParams, f 
 
 // headlines makes the snippets of a query on decrypted texts (#22) in one
 // statement, marked as the plaintext snippets are; one per text, in order.
+// query is a preview query (previewQuery).
 func (s *Store) headlines(ctx context.Context, query string, texts []string) ([]string, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
-	rows, err := s.q.Headlines(ctx, db.HeadlinesParams{Query: query, Bodies: texts})
+	rows, err := s.q.Headlines(ctx, db.HeadlinesParams{Preview: query, Bodies: texts, BudgetMs: previewBudget.Milliseconds()})
 	if err != nil {
 		return nil, fmt.Errorf("snippets: %w", err)
 	}
@@ -517,7 +555,7 @@ func (s *Store) openAttachment(store int64, sha string, part int, sealed []byte)
 // attachmentSnippets finds the attachment, as a plaintext row keeps the
 // start of its body.
 type sealedSnippets struct {
-	query *string
+	query *string        // the preview query; nil without a search text
 	texts map[int]string // by index of the page
 }
 
@@ -528,7 +566,8 @@ func newSealedSnippets(query *string) *sealedSnippets {
 func (b *sealedSnippets) add(row int, text string) { b.texts[row] = text }
 
 // sealedBody adds the body of the sealed row at index row of the page,
-// when the page has a query; a plaintext row has its snippet already.
+// when the page has a query; a plaintext row has its snippet from
+// TextSnippets.
 func (s *Store) sealedBody(b *sealedSnippets, row int, version int16, store int64, sha string, sealed []byte) error {
 	if b.query == nil || version == 0 {
 		return nil

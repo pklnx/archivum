@@ -103,14 +103,15 @@ SET has_attachment = @has_attachment, index_version = @index_version, crypt_key_
 WHERE sha256 = @sha256 AND store_id = @store_id AND crypt_version = 1 AND index_version < @index_version;
 
 -- name: ListUnindexed :many
--- Messages extracted by an older version, in primary key order after the
--- last one seen (the whole key, so that two copies of a hash in two
--- stores are both returned, #35), so a full pass reads the table once.
--- The bpchar cast lets the primary key index seek to the start of each
--- batch.
+-- Messages extracted by an older version, store by store, after the last
+-- one seen (the whole key, so that two copies of a hash in two stores are
+-- both returned, #35), so a full pass reads the table once. The rows of one
+-- store share the pages of the search indexes, so a batch writes far fewer
+-- of them than one of all stores. messages_sha_size_idx seeks to the start
+-- of each batch, with the bpchar cast.
 SELECT sha256, store_id, stored_path FROM messages
-WHERE index_version < @index_version AND (sha256, store_id) > (@after::bpchar, @after_store::bigint)
-ORDER BY sha256, store_id
+WHERE index_version < @index_version AND (store_id, sha256) > (@after_store::bigint, @after::bpchar)
+ORDER BY store_id, sha256
 LIMIT @row_limit;
 
 -- name: HasUnindexed :one

@@ -139,23 +139,6 @@ SELECT count(*)::bigint FROM address_access WHERE user_id = @user_id;
 -- transaction, as JSON; '' if none.
 SELECT coalesce(current_setting('archivum.address_access_ended', true), '')::text;
 
--- name: AddressMatches :many
--- Access by address: up to row_limit hashes the scope's address entries
--- open, found through envelopes_addr_keys_idx and checked by the address
--- arm of the location predicate. SearchMessages and the thread queries
--- narrow a scope of only address accounts to them (address_narrow); with
--- more, they walk as for every other scope.
-SELECT DISTINCT l.message_sha256::text AS sha256
-FROM envelopes e
-JOIN message_locations l ON l.id = e.location_id
-JOIN folders f ON f.id = l.folder_id
-WHERE e.addr_keys && @all_keys::text[]
-  AND f.account_id = ANY (@scope_address_accounts::bigint[])
-  AND scope_address_granted(l.id, f.account_id, @scope_address_accounts::bigint[],
-                            @scope_address_keys::text[], @scope_address_from::timestamptz[],
-                            @scope_address_until::timestamptz[])
-LIMIT @row_limit;
-
 -- name: AddressFolderCounts :many
 -- The number of distinct messages per folder that the scope's address
 -- entries open, through envelopes_addr_keys_idx: its cost grows with the

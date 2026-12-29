@@ -172,18 +172,37 @@ func (s *Store) FinishSplit(ctx context.Context) error {
 	})
 }
 
-// SplitPending reports whether a row has more than one holding: the split
-// has work. serve and worker queue the split at start while it has.
+// SplitPending reports whether a row of a retired store has more than one
+// holding, or one whose store its search keys do not begin with: the split
+// has work. serve and worker queue the split at start while it has, a
+// deletion run and a purge at their end (queueSplitIfPending): they can
+// leave a row with one holder of several.
 func (s *Store) SplitPending(ctx context.Context) (bool, error) { return s.q.SplitPending(ctx) }
+
+// queueSplitIfPending enqueues the split while it has work (SplitPending);
+// a run going on runs once more.
+func queueSplitIfPending(ctx context.Context, q *db.Queries) error {
+	pending, err := q.SplitPending(ctx)
+	if err != nil || !pending {
+		return err
+	}
+	j := SplitJob()
+	j.RequeueIfRunning = true
+	_, err = enqueueJobs(ctx, q, []NewJob{j}, true)
+	return err
+}
 
 // SplitRow is a row of a retired store the split examines.
 type SplitRow struct {
 	Seq  int64
 	Key  MessageKey
 	Size int64
-	// Holders is the number of stores that hold the row: the split has
-	// work for it only with two or more.
+	// Holders is the number of stores that hold the row: with two or more
+	// the split makes copies (SettleRow).
 	Holders int
+	// Unassigned: the row's search keys do not begin with the store of a
+	// holder; with one holder AssignSearchStore changes that.
+	Unassigned bool
 }
 
 // SplitRows returns the rows of retired stores after seq after, in seq
@@ -195,7 +214,7 @@ func (s *Store) SplitRows(ctx context.Context, after int64, limit int) ([]SplitR
 	}
 	out := make([]SplitRow, len(rows))
 	for i, r := range rows {
-		out[i] = SplitRow{Seq: r.Seq, Key: MessageKey{Store: r.StoreID, SHA256: r.Sha256}, Size: r.Size, Holders: int(r.Holders)}
+		out[i] = SplitRow{Seq: r.Seq, Key: MessageKey{Store: r.StoreID, SHA256: r.Sha256}, Size: r.Size, Holders: int(r.Holders), Unassigned: r.Unassigned}
 	}
 	return out, nil
 }
@@ -268,7 +287,8 @@ type SettleResult struct {
 // an orphan.
 //
 // The split's rule: the holder of the row's lowest location id keeps the
-// row; every other holder gets a copy (InsertSplitCopy: the same
+// row, whose search keys then begin with that holder's store
+// (AssignSearchStore); every other holder gets a copy (InsertSplitCopy: the same
 // created_at and index fields, split_from_seq, a new seq), its
 // attachment text and extraction state, or a job for it, and its
 // locations, which releases its holding. A separation's rule for a row
@@ -412,6 +432,11 @@ func (s *Store) SettleRow(ctx context.Context, k MessageKey, mode SettleMode, pa
 			res.Moved = move
 			res.Used = append(res.Used, move)
 		}
+		if move == 0 && retired {
+			if _, err := q.AssignSearchStore(ctx, db.AssignSearchStoreParams{StoreID: k.Store, Sha256: k.SHA256}); err != nil {
+				return fmt.Errorf("assign (%d, %s): %w", k.Store, k.SHA256, err)
+			}
+		}
 		if mode.Encrypt != 0 && move != 0 {
 			return q.CountContentCryptMove(ctx, mode.Encrypt)
 		}
@@ -424,6 +449,26 @@ func (s *Store) SettleRow(ctx context.Context, k MessageKey, mode SettleMode, pa
 		return SettleResult{}, err
 	}
 	return res, nil
+}
+
+// AssignSearchStore gives a row of a retired store with one holder to
+// that holder: its search keys then begin with the holder's store. It
+// needs no file and changes nothing else, so unlike SettleRow it defers for
+// no deletion run or job. It holds the blob lock shared: a deletion batch
+// locks a holding before its row, here the row comes first. A row with
+// several holders stays for SettleRow.
+func (s *Store) AssignSearchStore(ctx context.Context, k MessageKey) error {
+	return s.inWriteTx(ctx, true, func(q *db.Queries) error {
+		_, err := q.LockSplitRow(ctx, db.LockSplitRowParams{StoreID: k.Store, Sha256: k.SHA256})
+		if isNoRows(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("lock row (%d, %s): %w", k.Store, k.SHA256, err)
+		}
+		_, err = q.AssignSearchStore(ctx, db.AssignSearchStoreParams{StoreID: k.Store, Sha256: k.SHA256})
+		return err
+	})
 }
 
 // storeEnabling reports whether the account of account store st, among

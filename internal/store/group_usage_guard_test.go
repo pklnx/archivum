@@ -60,7 +60,7 @@ var (
 )
 
 var (
-	sqlLineComment  = regexp.MustCompile(`--[^\n]*`)
+	sqlLineComment  = regexp.MustCompile(`'[^']*'|--[^\n]*`)
 	sqlBlockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
 	sqlSpace        = regexp.MustCompile(`\s+`)
 	sqlQueryName    = regexp.MustCompile(`(?m)^-- name: (\w+) :\w+`)
@@ -69,7 +69,12 @@ var (
 // normalizeSQL lower-cases sql, removes comments and collapses whitespace.
 func normalizeSQL(sql string) string {
 	sql = sqlBlockComment.ReplaceAllString(sql, " ")
-	sql = sqlLineComment.ReplaceAllString(sql, " ")
+	sql = sqlLineComment.ReplaceAllStringFunc(sql, func(m string) string {
+		if m[0] == '\'' {
+			return m // a string, which can contain --
+		}
+		return " "
+	})
 	return strings.TrimSpace(sqlSpace.ReplaceAllString(strings.ToLower(sql), " "))
 }
 
