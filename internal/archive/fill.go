@@ -212,6 +212,8 @@ type Filler struct {
 	// start, and a running one stops before the next message and stays
 	// running: it continues once space is freed. Its health is unchanged.
 	Storage *quota.Gate
+	// BeforeRun, if set, is called for tests at the start of Run.
+	BeforeRun func(fillID int64)
 
 	// limitRun replaces the run's time limit; a test seam.
 	limitRun func(context.Context) (context.Context, context.CancelFunc)
@@ -248,6 +250,9 @@ func (f *Filler) now() time.Time {
 // ErrFillBusy while the lock is held elsewhere or another fill of the
 // account runs.
 func (f *Filler) Run(ctx context.Context, fillID int64) (*store.Fill, error) {
+	if f.BeforeRun != nil {
+		f.BeforeRun(fillID)
+	}
 	fill, err := f.Store.GetFill(ctx, fillID)
 	if err != nil {
 		return nil, err

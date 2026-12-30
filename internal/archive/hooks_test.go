@@ -48,3 +48,6 @@ func SaveRedoingForTest(ctx context.Context, blobs *blobstore.Store, lookup *sto
 // SetBeforeJournalSave sets a hook called before a journal import saves
 // a batch.
 func SetBeforeJournalSave(im *Importer, f func()) { im.beforeJournalSave = f }
+
+// SetBeforeRelease sets a hook called before FillRunner releases a claim.
+func SetBeforeRelease(r *FillRunner, fn func(fillID int64)) { r.beforeRelease = fn }

@@ -47,6 +47,10 @@ type FillRunner struct {
 	// blocks must also return when ctx is done.
 	BeforeRun func(ctx context.Context, fillID int64)
 
+	// beforeRelease, if set, is called before release ends a fill's claim;
+	// a test seam.
+	beforeRelease func(fillID int64)
+
 	mu     sync.Mutex
 	queue  []int64         // fill IDs
 	queued map[int64]int64 // fill ID -> account ID
@@ -115,6 +119,9 @@ func (r *FillRunner) PendingFills() map[int64]time.Time {
 
 // release ends the claim that next took on the fill.
 func (r *FillRunner) release(id int64) {
+	if r.beforeRelease != nil {
+		r.beforeRelease(id)
+	}
 	r.mu.Lock()
 	delete(r.claimed, id)
 	r.mu.Unlock()
@@ -131,6 +138,16 @@ func (r *FillRunner) now() time.Time {
 // start.
 func (r *FillRunner) held() bool {
 	return r.now().Before(r.HoldUntil)
+}
+
+// due reports whether f is an active recurring fill whose next scheduled
+// run has come, after HoldUntil.
+func (r *FillRunner) due(f *store.Fill) bool {
+	if r.held() {
+		return false
+	}
+	next, ok := r.Schedule.NextFill(f)
+	return ok && !r.now().Before(next)
 }
 
 func (r *FillRunner) init() {
@@ -260,12 +277,17 @@ func (r *FillRunner) runClaimed(ctx context.Context, id int64) bool {
 		return false
 	}
 	log := r.Filler.logger().With("fill", id)
-	if r.held() {
-		// Queued directly (a new or resumed recurring fill): it runs once
-		// the hold is over, picked up as a running fill.
-		if f, err := r.Filler.Store.GetFill(ctx, id); err == nil && f.Recurring() {
+	if f, err := r.Filler.Store.GetFill(ctx, id); err == nil {
+		if r.held() && f.Recurring() {
+			// Queued directly (a new or resumed recurring fill): it runs once
+			// the hold is over, picked up as a running fill.
 			log.Info("recurring fill waits for the hold after the start", "until", r.HoldUntil)
 			return false
+		}
+		if f.Status != store.FillRunning && !r.due(f) {
+			// Already ended or not yet due after a duplicate Enqueue (#315).
+			log.Debug("fill skipped", "status", f.Status)
+			return true
 		}
 	}
 	fill, err := r.Filler.Run(ctx, id)

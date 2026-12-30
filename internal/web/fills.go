@@ -217,6 +217,14 @@ func (s *Server) requireFills(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func (s *Server) enqueueFill(ctx context.Context, fillID, accountID int64) {
+	if s.aroundFillEnqueue != nil {
+		s.aroundFillEnqueue(ctx, fillID, func() { s.fills.Enqueue(fillID, accountID) })
+		return
+	}
+	s.fills.Enqueue(fillID, accountID)
+}
+
 // pathSMTPAccount is pathAccount for requests about fills.
 func (s *Server) pathSMTPAccount(w http.ResponseWriter, r *http.Request) (*store.Account, bool) {
 	a, ok := s.pathAccount(w, r)
@@ -366,7 +374,7 @@ func (s *Server) handleStartFill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("fill started", "account", a.Name, "fill", fill.ID)
-	s.fills.Enqueue(fill.ID, a.ID)
+	s.enqueueFill(r.Context(), fill.ID, a.ID)
 	s.writeJSON(w, http.StatusAccepted, map[string]int64{"id": fill.ID})
 }
 
@@ -496,7 +504,7 @@ func (s *Server) switchFillOn(w http.ResponseWriter, r *http.Request, a *store.A
 		return
 	}
 	s.log.Info("fill keeps running", "account", a.Name, "fill", fill.ID)
-	s.fills.Enqueue(fill.ID, a.ID)
+	s.enqueueFill(r.Context(), fill.ID, a.ID)
 	s.writeJSON(w, http.StatusAccepted, map[string]int64{"id": fill.ID})
 }
 
@@ -579,7 +587,7 @@ func (s *Server) handleResumeFill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("fill resumed", "account", a.Name, "fill", fill.ID)
-	s.fills.Enqueue(fill.ID, a.ID)
+	s.enqueueFill(r.Context(), fill.ID, a.ID)
 	s.writeJSON(w, http.StatusAccepted, map[string]int64{"id": fill.ID})
 }
 
