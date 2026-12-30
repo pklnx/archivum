@@ -5,7 +5,7 @@
 // violation, which covers flatpickr's positioning under style-src 'self'.
 import { devices, type Locator, type Page } from "@playwright/test";
 import { isChunkOf } from "../scripts/lazyChunks.mjs";
-import { expect, test } from "./fixtures";
+import { animationsDone, expect, test } from "./fixtures";
 import { focusOnBody, useClickModel } from "./clickModel";
 import { clickIntoFrame, openLong } from "./mailFrame";
 import { sideScrolls } from "./layout";
@@ -908,5 +908,400 @@ test.describe("short window with less room above than the calendar's real height
     const monthBefore = await calendar.locator(".flatpickr-current-month").textContent();
     await calendar.getByLabel("Nächster Monat").click();
     await expect(calendar.locator(".flatpickr-current-month")).not.toHaveText(monthBefore ?? "");
+  });
+});
+
+// Overflowing short/narrow filter forms scroll inside .search-filters without
+// scrolling the document, while non-overflowing sizes stay unchanged (#309).
+const shortFilterText = [
+  {
+    locale: "en-US",
+    messages: "Messages",
+    button: "Filters",
+    edit: "Edit filters",
+    active: "Active filters",
+    from: "From",
+    to: "To or Cc",
+    presets: ["Any time", "Last 7 days", "Last 30 days", "This year", "Custom"],
+    since: "Since",
+    until: "Until",
+    has: "Has attachment",
+    group: "Group by conversation",
+    wideShortHeight: 340,
+  },
+  {
+    locale: "de-DE",
+    messages: "Nachrichten",
+    button: "Filter",
+    edit: "Filter bearbeiten",
+    active: "Aktive Filter",
+    from: "Von",
+    to: "An oder Cc",
+    presets: ["Beliebig", "Letzte 7 Tage", "Letzte 30 Tage", "Dieses Jahr", "Benutzerdefiniert"],
+    since: "Ab",
+    until: "Bis",
+    has: "Mit Anhang",
+    group: "Nach Konversation gruppieren",
+    wideShortHeight: 408,
+  },
+] as const;
+
+async function syncFrames(page: Page, count = 4) {
+  await page.evaluate(
+    (n) =>
+      new Promise<void>((resolve) => {
+        let i = 0;
+        const step = () => (++i >= n ? resolve() : requestAnimationFrame(step));
+        requestAnimationFrame(step);
+      }),
+    count,
+  );
+}
+
+async function expectUncapped(page: Page, form: Locator) {
+  await syncFrames(page, 4);
+  const state = await form.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const popover = el.closest<HTMLElement>(".filter-popover__content")!;
+    const caret = popover.querySelector<HTMLElement>(".cds--popover-caret");
+    const cr = caret?.getBoundingClientRect();
+    const caretStyle = caret ? getComputedStyle(caret) : null;
+    return {
+      hasScrollClass: el.classList.contains("search-filters--scroll"),
+      overflowY: cs.overflowY,
+      maxHeight: cs.maxHeight,
+      capProp: el.style.getPropertyValue("--filter-max-block-size"),
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      popoverOverflowY: getComputedStyle(popover).overflowY,
+      caretVisible: !!caret && caretStyle?.display !== "none" && caretStyle?.visibility !== "hidden" && (cr?.width ?? 0) > 0 && (cr?.height ?? 0) > 0,
+    };
+  });
+  expect(state.hasScrollClass, `uncapped form has no scroll class: ${JSON.stringify(state)}`).toBe(false);
+  expect(state.overflowY, "overflowY stays visible").toBe("visible");
+  expect(state.maxHeight, "maxHeight stays none").toBe("none");
+  expect(state.capProp, "--filter-max-block-size is unset").toBe("");
+  expect(state.scrollHeight, "form does not overflow").toBe(state.clientHeight);
+  expect(state.popoverOverflowY, "popover content does not clip caret").toBe("visible");
+  expect(state.caretVisible, "popover caret remains visible").toBe(true);
+  await inViewport(page, form);
+}
+
+for (const lang of shortFilterText) {
+  for (const height of [568, 500]) {
+    test.describe(`short narrow window 320×${height}, ${lang.locale} (#309)`, () => {
+      test.use({ viewport: { width: 320, height }, locale: lang.locale });
+
+      test("every control scrolls into view inside the form and works, without scrolling the page", async ({ page }) => {
+        await page.goto("/");
+        await expect(page.getByRole("list", { name: lang.messages }).getByRole("button").first()).toBeVisible();
+        await page.getByRole("button", { name: lang.button, exact: true }).click();
+        const form = page.getByRole("group", { name: lang.button, exact: true });
+        await expect(form).toBeVisible();
+        await expect(form).toHaveClass(/search-filters--scroll/);
+        await syncFrames(page, 2);
+
+        const initial = await form.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          const p = el.closest<HTMLElement>(".filter-popover__content")!.getBoundingClientRect();
+          return {
+            formTop: r.top,
+            formBottom: r.bottom,
+            popoverTop: p.top,
+            popoverBottom: p.bottom,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            windowScrollY: window.scrollY,
+            docScrollHeight: document.documentElement.scrollHeight,
+            docClientHeight: document.documentElement.clientHeight,
+          };
+        });
+        expect(initial.popoverTop, `popover inside viewport: ${JSON.stringify(initial)}`).toBeGreaterThanOrEqual(0);
+        expect(initial.popoverBottom, `popover inside viewport: ${JSON.stringify(initial)}`).toBeLessThanOrEqual(height);
+        expect(initial.formTop, `form inside viewport: ${JSON.stringify(initial)}`).toBeGreaterThanOrEqual(0);
+        expect(initial.formBottom, `form inside viewport: ${JSON.stringify(initial)}`).toBeLessThanOrEqual(height);
+        expect(initial.windowScrollY, "window does not scroll").toBe(0);
+        expect(initial.docScrollHeight, "document does not overflow vertically").toBe(initial.docClientHeight);
+        expect(initial.scrollHeight, "form scrolls vertically").toBeGreaterThan(initial.clientHeight);
+        expect(initial.scrollWidth, "form does not overflow horizontally").toBeLessThanOrEqual(initial.clientWidth);
+        expect(await sideScrolls(page), "page does not scroll sideways").toBe(false);
+
+        const revealAndCheck = async (target: Locator, name: string, expectScrolled = false) => {
+          await target.evaluate((el) => el.scrollIntoView({ block: "nearest" }));
+          const box = await target.evaluate((el) => {
+            const f = document.querySelector<HTMLElement>(".search-filters")!;
+            const fr = f.getBoundingClientRect();
+            const r = el.getBoundingClientRect();
+            return {
+              top: r.top,
+              bottom: r.bottom,
+              formTop: fr.top,
+              formBottom: fr.bottom,
+              scrollTop: f.scrollTop,
+              windowScrollY: window.scrollY,
+            };
+          });
+          expect(box.windowScrollY, `${name}: window did not scroll`).toBe(0);
+          expect(box.top, `${name} top inside form: ${JSON.stringify(box)}`).toBeGreaterThanOrEqual(box.formTop - 0.5);
+          expect(box.bottom, `${name} bottom inside form: ${JSON.stringify(box)}`).toBeLessThanOrEqual(box.formBottom + 0.5);
+          expect(box.top, `${name} top inside viewport`).toBeGreaterThanOrEqual(0);
+          expect(box.bottom, `${name} bottom inside viewport`).toBeLessThanOrEqual(height);
+          if (expectScrolled) expect(box.scrollTop, `${name}: form scrolled`).toBeGreaterThan(0);
+        };
+
+        const from = form.getByRole("textbox", { name: lang.from });
+        const to = form.getByRole("textbox", { name: lang.to });
+        const since = form.getByRole("textbox", { name: lang.since });
+        const until = form.getByRole("textbox", { name: lang.until });
+        const hasLabel = form.locator("label", { hasText: lang.has });
+        const groupLabel = form.locator("label", { hasText: lang.group });
+
+        await revealAndCheck(from, lang.from);
+        await revealAndCheck(to, lang.to);
+        for (const preset of lang.presets) {
+          await revealAndCheck(form.locator(".cds--radio-button__label", { hasText: preset }), preset);
+        }
+        await revealAndCheck(since, lang.since, height === 500);
+        await revealAndCheck(until, lang.until, true);
+        await revealAndCheck(hasLabel, lang.has, true);
+        await hasLabel.click();
+        await expect(page).toHaveURL(/[?&]q=has%3Aattachment(&|$)/);
+
+        await revealAndCheck(groupLabel, lang.group, true);
+        await groupLabel.click();
+        await expect(page).toHaveURL(/[?&]group=1(&|$)/);
+        expect(await page.evaluate(() => window.scrollY)).toBe(0);
+
+        // Scroll back up and use From.
+        await revealAndCheck(from, lang.from);
+        await from.fill("sam");
+        await expect(page).toHaveURL(/from%3Asam/);
+        expect(await page.evaluate(() => window.scrollY)).toBe(0);
+      });
+
+      test("calendar opens for both date fields inside the viewport, with Tab and Escape unchanged", async ({ page }) => {
+        await page.goto("/");
+        await expect(page.getByRole("list", { name: lang.messages }).getByRole("button").first()).toBeVisible();
+        const button = page.getByRole("button", { name: lang.button, exact: true });
+        await button.click();
+        const form = page.getByRole("group", { name: lang.button, exact: true });
+        const calendar = page.locator(".flatpickr-calendar.open");
+        await expect(form).toBeVisible();
+        await expect(form).toHaveClass(/search-filters--scroll/);
+
+        for (const fieldName of [lang.since, lang.until]) {
+          const field = form.getByRole("textbox", { name: fieldName });
+          await field.evaluate((el) => el.scrollIntoView({ block: "nearest" }));
+          await field.click();
+          await expect(calendar).toBeVisible();
+          await animationsDone(calendar);
+          await syncFrames(page, 2);
+          await inViewport(page, calendar);
+          await expect(field).toBeFocused();
+
+          // First Escape directly from the field closes the calendar and keeps focus in the field.
+          await page.keyboard.press("Escape");
+          await expect(calendar).toHaveCount(0);
+          await expect(form).toBeVisible();
+          await expect(field).toBeFocused();
+
+          // Reopen, Tab into a calendar day, then Escape back to the popover.
+          await field.click();
+          await expect(calendar).toBeVisible();
+          await animationsDone(calendar);
+          await syncFrames(page, 2);
+          await inViewport(page, calendar);
+          await page.keyboard.press("Tab");
+          await expect(calendar.locator(".flatpickr-day:focus")).toHaveCount(1);
+          await page.keyboard.press("Escape");
+          await expect(calendar).toHaveCount(0);
+          await expect(form).toBeVisible();
+        }
+
+        // Second Escape closes the popover and returns focus to the Filters button.
+        await page.keyboard.press("Escape");
+        await expect(form).toHaveCount(0);
+        await expect(button).toBeFocused();
+      });
+    });
+  }
+
+  test.describe(`scroll while calendar open at 320×568, ${lang.locale} (#309)`, () => {
+    test.use({ viewport: { width: 320, height: 568 }, locale: lang.locale });
+
+    test("scrolling the form while Until's calendar is open moves the calendar with its field without fighting scrollTop", async ({ page }) => {
+      await page.goto("/");
+      await expect(page.getByRole("list", { name: lang.messages }).getByRole("button").first()).toBeVisible();
+      await page.getByRole("button", { name: lang.button, exact: true }).click();
+      const form = page.getByRole("group", { name: lang.button, exact: true });
+      const until = form.getByRole("textbox", { name: lang.until });
+      const calendar = page.locator(".flatpickr-calendar.open");
+      await expect(form).toHaveClass(/search-filters--scroll/);
+
+      // Scroll to the end of the form so Until is in view and the calendar starts clamped at top (~8..344).
+      await form.evaluate((el) => {
+        el.scrollTop = el.scrollHeight;
+      });
+      await until.click();
+      await expect(calendar).toBeVisible();
+      await animationsDone(calendar);
+      await syncFrames(page, 2);
+
+      const measure = () =>
+        page.evaluate(() => {
+          const f = document.querySelector<HTMLElement>(".search-filters")!;
+          const c = document.querySelector(".flatpickr-calendar.open")!.getBoundingClientRect();
+          return { scrollTop: f.scrollTop, calTop: c.top, calBottom: c.bottom };
+        });
+
+      const before = await measure();
+      expect(before.scrollTop, `scrolled down to Until: ${JSON.stringify(before)}`).toBeGreaterThan(60);
+      expect(before.calTop, `calendar held near viewport top: ${JSON.stringify(before)}`).toBeGreaterThanOrEqual(7);
+      expect(before.calTop, `calendar starts clamped at top: ${JSON.stringify(before)}`).toBeLessThanOrEqual(12);
+
+      const targetScroll = before.scrollTop - 60;
+      await form.evaluate((el, y) => {
+        el.scrollTop = y;
+      }, targetScroll);
+
+      await expect.poll(async () => (await measure()).calTop).toBeGreaterThan(before.calTop + 30);
+      const after = await measure();
+      expect(Math.abs(after.scrollTop - targetScroll), `user scrollTop preserved: ${JSON.stringify(after)}`).toBeLessThanOrEqual(1);
+      await inViewport(page, calendar);
+    });
+  });
+
+  test.describe(`Edit filters reveals off-screen focused fields, ${lang.locale} (#309)`, () => {
+    test.describe("phone 320×500 date filters", () => {
+      test.use({ viewport: { width: 320, height: 500 }, locale: lang.locale });
+
+      for (const [q, fieldName] of [
+        ["after:2024-03-15", lang.since],
+        ["before:2024-12-01", lang.until],
+      ] as const) {
+        test(`Edit filters reveals ${fieldName} inside the capped form`, async ({ page }) => {
+          await page.goto(`/?q=${encodeURIComponent(q)}`);
+          await expect(page.getByRole("list", { name: lang.messages }).getByRole("button").first()).toBeVisible();
+          await page.getByRole("list", { name: lang.active }).getByRole("button", { name: lang.edit }).click();
+          const form = page.getByRole("group", { name: lang.button, exact: true });
+          const field = form.getByRole("textbox", { name: fieldName });
+          await expect(form).toBeVisible();
+          await expect(form).toHaveClass(/search-filters--scroll/);
+          await expect(field).toBeFocused();
+
+          await expect.poll(async () => {
+            return field.evaluate((el) => {
+              const f = document.querySelector<HTMLElement>(".search-filters")!;
+              const fr = f.getBoundingClientRect();
+              const r = el.getBoundingClientRect();
+              return {
+                scrollTop: f.scrollTop,
+                windowScrollY: window.scrollY,
+                inside: r.top >= fr.top - 0.5 && r.bottom <= fr.bottom + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight,
+              };
+            });
+          }).toEqual({ scrollTop: expect.any(Number), windowScrollY: 0, inside: true });
+          expect(await form.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+        });
+      }
+    });
+
+    test.describe(`wide short window 1280×${lang.wideShortHeight} has:attachment`, () => {
+      test.use({ viewport: { width: 1280, height: lang.wideShortHeight }, locale: lang.locale });
+
+      test("Edit filters reveals Has attachment inside the capped form", async ({ page }) => {
+        await page.goto("/?q=has%3Aattachment");
+        await expect(page.getByRole("list", { name: lang.messages }).getByRole("button").first()).toBeVisible();
+        await page.getByRole("list", { name: lang.active }).getByRole("button", { name: lang.edit }).click();
+        const form = page.getByRole("group", { name: lang.button, exact: true });
+        const checkbox = form.getByRole("checkbox", { name: lang.has });
+        await expect(form).toBeVisible();
+        await expect(form).toHaveClass(/search-filters--scroll/);
+        await expect(checkbox).toBeFocused();
+
+        await expect.poll(async () => {
+          return checkbox.evaluate((el) => {
+            const f = document.querySelector<HTMLElement>(".search-filters")!;
+            const fr = f.getBoundingClientRect();
+            const r = (el.closest(".cds--form-item") ?? el).getBoundingClientRect();
+            return {
+              scrollTop: f.scrollTop,
+              windowScrollY: window.scrollY,
+              inside: r.top >= fr.top - 0.5 && r.bottom <= fr.bottom + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight,
+            };
+          });
+        }).toEqual({ scrollTop: expect.any(Number), windowScrollY: 0, inside: true });
+        expect(await form.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      });
+    });
+  });
+}
+
+for (const size of [
+  { name: "desktop 1280×800", viewport: { width: 1280, height: 800 } },
+  { name: "phone 390×780", viewport: { width: 390, height: 780 } },
+]) {
+  test.describe(`non-overflowing ${size.name} (#309)`, () => {
+    test.use({ viewport: size.viewport });
+
+    test("form is uncapped and caret stays visible", async ({ page }) => {
+      await ready(page);
+      const { button, form } = parts(page);
+      await button.click();
+      await expect(form).toBeVisible();
+      await expectUncapped(page, form);
+    });
+  });
+}
+
+test.describe("non-overflowing de-DE 1280×500 flipped placement (#309)", () => {
+  test.use({ viewport: { width: 1280, height: 500 }, locale: "de-DE" });
+
+  test("stays uncapped on first open (lazy load) and second open", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByRole("list", { name: "Nachrichten" }).getByRole("button").first()).toBeVisible();
+    const button = page.getByRole("button", { name: "Filter", exact: true });
+    const form = page.getByRole("group", { name: "Filter", exact: true });
+
+    // Path 1: first open of a freshly loaded page (FilterPanel lazy chunk loads).
+    const chunk = page.waitForResponse((r) => isChunkOf(fileOf(new URL(r.url()).pathname), "FilterPanel"));
+    await button.click();
+    expect((await chunk).status()).toBe(200);
+    await expect(form).toBeVisible();
+    await expect.poll(async () => (await form.boundingBox())?.y ?? 999).toBeLessThan(80);
+    await expectUncapped(page, form);
+
+    // Path 2: close and reopen.
+    await button.click();
+    await expect(form).toHaveCount(0);
+    await button.click();
+    await expect(form).toBeVisible();
+    await expect.poll(async () => (await form.boundingBox())?.y ?? 999).toBeLessThan(80);
+    await expectUncapped(page, form);
+  });
+
+  test("clears the cap and flips cleanly when resized from 1280×460 to 1280×500", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 460 });
+    await page.goto("/");
+    await expect(page.getByRole("list", { name: "Nachrichten" }).getByRole("button").first()).toBeVisible();
+    const button = page.getByRole("button", { name: "Filter", exact: true });
+    const form = page.getByRole("group", { name: "Filter", exact: true });
+    await button.click();
+    await expect(form).toBeVisible();
+    await expect(form).toHaveClass(/search-filters--scroll/);
+    await syncFrames(page, 2);
+    await inViewport(page, form);
+    expect(await form.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+
+    // Path 3: resize to 1280×500 -> uncapped at flipped top (~54..56 px).
+    await page.setViewportSize({ width: 1280, height: 500 });
+    await expect.poll(async () => {
+      const box = await form.boundingBox();
+      const capped = await form.evaluate((el) => el.classList.contains("search-filters--scroll"));
+      return !capped && (box?.y ?? 999) < 80;
+    }).toBe(true);
+    await expectUncapped(page, form);
   });
 });

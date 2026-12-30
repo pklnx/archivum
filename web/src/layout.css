@@ -620,6 +620,15 @@ select,
   padding: 1rem;
   background-color: var(--cds-layer-01);
 }
+/* When the filter form overflows the layout viewport height below its placed
+   top, cap its height and scroll inside the popover without clipping Carbon's
+   caret on .filter-popover__content (pklnx/archivum#309). */
+.search-filters--scroll {
+  max-block-size: calc(var(--filter-max-block-size) - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding-block-end: calc(1rem + var(--app-keyboard-inset, 0px));
+}
 .search-filters .cds--form-item.cds--checkbox-wrapper {
   margin: 0;
 }

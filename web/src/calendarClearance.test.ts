@@ -802,6 +802,49 @@ describe("keepCalendarClear", () => {
       stop();
     }
   });
+
+  it("on scroller scroll repositions the calendar inside the view, calls onPlaced, and leaves scrollTop unchanged (#309)", () => {
+    // 320×568 geometry: calendar above a stacked range, initially scrolled to Until (Since at 336, calendar clamped to 8..344).
+    vi.stubGlobal("innerHeight", 568);
+    Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, value: 568 });
+    const vv = new Viewport(568);
+    setViewport(vv);
+    const p = page({ fieldTop: 508, above: true });
+    p.scroller.scrollTop = 172;
+    p.fp._positionCalendar();
+    const placed = vi.fn();
+    const stop = keepCalendarClear(p.fp, p.field, 8, placed);
+    flushFrames();
+    expect(p.calendar.getBoundingClientRect().top).toBe(8);
+    expect(p.scroller.scrollTop).toBe(172);
+
+    // User scrolls the container up by 60 px (Since moves from 336 to 396): calendar moves down to follow (58..394).
+    p.scroller.scrollTop = 112;
+    p.scroller.dispatchEvent(new Event("scroll"));
+    expect(p.calendar.getBoundingClientRect().top).toBe(58);
+    expect(p.calendar.getBoundingClientRect().bottom).toBe(394);
+    expect(p.scroller.scrollTop).toBe(112);
+    expect(placed).toHaveBeenCalledTimes(2);
+
+    // Even when a keyboard is open (where run() would scroll the container), a user scroll never fights scrollTop.
+    vv.set(420);
+    const afterKeyboard = p.scroller.scrollTop;
+    const beforeUserScroll = Math.max(0, afterKeyboard - 40);
+    p.scroller.scrollTop = beforeUserScroll;
+    p.scroller.dispatchEvent(new Event("scroll"));
+    expect(p.scroller.scrollTop, "scroller scroll listener must not override user scrollTop").toBe(beforeUserScroll);
+    expect(p.calendar.getBoundingClientRect().top).toBeGreaterThanOrEqual(8);
+    expect(p.calendar.getBoundingClientRect().bottom).toBeLessThanOrEqual(420 - 8);
+
+    // After stop(), scrolling the container does nothing.
+    const callsBeforeStop = placed.mock.calls.length;
+    const topBeforeStop = p.calendar.style.top;
+    stop();
+    p.scroller.scrollTop = 50;
+    p.scroller.dispatchEvent(new Event("scroll"));
+    expect(placed).toHaveBeenCalledTimes(callsBeforeStop);
+    expect(p.calendar.style.top).toBe(topBeforeStop);
+  });
 });
 
 describe("typingCover (#294)", () => {
