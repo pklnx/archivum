@@ -349,13 +349,42 @@ func (r *searchReads) count(node map[string]any) {
 	}
 }
 
+type readsKey struct {
+	scope   string
+	filter  string
+	threads bool
+}
+
+// readsBaseline caches EXPLAIN ANALYZE measurements of an unmodified
+// comparison world across the subtests of one test.
+type readsBaseline struct {
+	w     *readsWorld
+	cache map[readsKey]searchReads
+}
+
+func newReadsBaseline(w *readsWorld) *readsBaseline {
+	return &readsBaseline{w: w, cache: map[readsKey]searchReads{}}
+}
+
+func (b *readsBaseline) reads(scope, filterName string, f store.SearchFilter, threads bool) searchReads {
+	b.w.t.Helper()
+	k := readsKey{scope: scope, filter: filterName, threads: threads}
+	if r, ok := b.cache[k]; ok {
+		return r
+	}
+	f.Scope = b.w.scopes[scope]
+	r := b.w.reads(f, threads)
+	b.cache[k] = r
+	return r
+}
+
 // sameReads compares the searches of all scopes and filters in two
 // worlds: the same rows, the same number of rows read from each table, and
 // blocks within 1 %, at least 3: a page more or less of an index with other
 // keys on it. With copies, the entries of one hash, and with threads those
 // of one thread key, can go on on the next page of an index, for some of the
 // questions to it.
-func sameReads(t *testing.T, a, b *readsWorld, scopes []string, copies bool) {
+func sameReads(t *testing.T, a *readsWorld, b *readsBaseline, scopes []string, copies bool) {
 	t.Helper()
 	for _, scope := range scopes {
 		if _, ok := a.scopes[scope]; !ok {
@@ -365,8 +394,8 @@ func sameReads(t *testing.T, a, b *readsWorld, scopes []string, copies bool) {
 		for _, name := range slices.Sorted(maps.Keys(filters)) {
 			for _, threads := range []bool{false, true} {
 				fa, fb := filters[name], filters[name]
-				fa.Scope, fb.Scope, fa.Limit, fb.Limit = a.scopes[scope], b.scopes[scope], 20, 20
-				ra, rb := a.reads(fa, threads), b.reads(fb, threads)
+				fa.Scope, fa.Limit, fb.Limit = a.scopes[scope], 20, 20
+				ra, rb := a.reads(fa, threads), b.reads(scope, name, fb, threads)
 				what := fmt.Sprintf("%s, %s, threads %v", scope, name, threads)
 				if !slices.Equal(ra.rows, rb.rows) || len(ra.rows) == 0 && name != "negation" && (name != "gone" || !journals[scope]) {
 					t.Errorf("%s: rows differ, or there are none:\n%s\n\n%s", what, strings.Join(ra.rows, "\n"), strings.Join(rb.rows, "\n"))
@@ -414,7 +443,7 @@ var readsScopes = []string{"everything", "journal", "address", "address and own"
 // its hash alone; the index messages_thread_idx without the store; the look
 // for a newer message in every store.
 func TestSearchReadsOwnStoresOnly(t *testing.T) {
-	none := newReadsWorld(t, readsMail{})
+	none := newReadsBaseline(newReadsWorld(t, readsMail{}))
 	t.Run("the word", func(t *testing.T) { sameReads(t, newReadsWorld(t, readsMail{foreign: 3000}), none, readsScopes, false) })
 	t.Run("copies", func(t *testing.T) { sameReads(t, newReadsWorld(t, readsMail{copies: true}), none, readsScopes, true) })
 	t.Run("newer messages", func(t *testing.T) { sameReads(t, newReadsWorld(t, readsMail{joined: true}), none, readsScopes, false) })
@@ -696,7 +725,7 @@ func TestListByDate(t *testing.T) {
 // part at all.
 func TestLimitedReaders(t *testing.T) {
 	limited := []string{"address", "address and own", "folders", "folders and period", "full and folders", "full, folders and period"}
-	none := newReadsWorld(t, readsMail{})
+	none := newReadsBaseline(newReadsWorld(t, readsMail{}))
 	for _, n := range []int{1, 100, 1000} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			some := newReadsWorld(t, readsMail{hidden: n})
@@ -734,7 +763,7 @@ func TestLimitedReaders(t *testing.T) {
 // Counter-proof, fails: the filters before the visibility of a message in
 // CountThreadPageMatches.
 func TestLimitedConversations(t *testing.T) {
-	sameReads(t, newReadsWorld(t, readsMail{talk: true}), newReadsWorld(t, readsMail{}), []string{"address", "address and own", "folders", "folders and period", "full and folders"}, false)
+	sameReads(t, newReadsWorld(t, readsMail{talk: true}), newReadsBaseline(newReadsWorld(t, readsMail{})), []string{"address", "address and own", "folders", "folders and period", "full and folders"}, false)
 }
 
 // TestSearchPlanPerCall: PostgreSQL plans the statements of a search for
