@@ -378,6 +378,11 @@ func (b *readsBaseline) reads(scope, filterName string, f store.SearchFilter, th
 	return r
 }
 
+type recordedReads struct {
+	reads searchReads
+	paths []bool
+}
+
 // sameReads compares the searches of all scopes and filters in two
 // worlds: the same rows, the same number of rows read from each table, and
 // blocks within 1 %, at least 3: a page more or less of an index with other
@@ -385,6 +390,14 @@ func (b *readsBaseline) reads(scope, filterName string, f store.SearchFilter, th
 // of one thread key, can go on on the next page of an index, for some of the
 // questions to it.
 func sameReads(t *testing.T, a *readsWorld, b *readsBaseline, scopes []string, copies bool) {
+	t.Helper()
+	sameReadsRecorded(t, a, b, scopes, copies, nil)
+}
+
+// sameReadsRecorded is sameReads and, when record is non-nil, captures each
+// a.reads result along with the SetAddressPathHook calls observed solely
+// during a.reads (never during b.reads).
+func sameReadsRecorded(t *testing.T, a *readsWorld, b *readsBaseline, scopes []string, copies bool, record map[readsKey]recordedReads) {
 	t.Helper()
 	for _, scope := range scopes {
 		if _, ok := a.scopes[scope]; !ok {
@@ -395,7 +408,17 @@ func sameReads(t *testing.T, a *readsWorld, b *readsBaseline, scopes []string, c
 			for _, threads := range []bool{false, true} {
 				fa, fb := filters[name], filters[name]
 				fa.Scope, fa.Limit, fb.Limit = a.scopes[scope], 20, 20
-				ra, rb := a.reads(fa, threads), b.reads(scope, name, fb, threads)
+				var ra searchReads
+				if record != nil {
+					var paths []bool
+					restore := store.SetAddressPathHook(func(narrowed bool) { paths = append(paths, narrowed) })
+					ra = a.reads(fa, threads)
+					restore()
+					record[readsKey{scope: scope, filter: name, threads: threads}] = recordedReads{reads: ra, paths: paths}
+				} else {
+					ra = a.reads(fa, threads)
+				}
+				rb := b.reads(scope, name, fb, threads)
 				what := fmt.Sprintf("%s, %s, threads %v", scope, name, threads)
 				if !slices.Equal(ra.rows, rb.rows) || len(ra.rows) == 0 && name != "negation" && (name != "gone" || !journals[scope]) {
 					t.Errorf("%s: rows differ, or there are none:\n%s\n\n%s", what, strings.Join(ra.rows, "\n"), strings.Join(rb.rows, "\n"))
@@ -729,25 +752,31 @@ func TestLimitedReaders(t *testing.T) {
 	for _, n := range []int{1, 100, 1000} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			some := newReadsWorld(t, readsMail{hidden: n})
-			sameReads(t, some, none, limited, false)
 			if n != 1000 {
+				sameReads(t, some, none, limited, false)
 				return
 			}
-			var paths []bool
-			defer store.SetAddressPathHook(func(narrowed bool) { paths = append(paths, narrowed) })()
+			recorded := map[readsKey]recordedReads{}
+			sameReadsRecorded(t, some, none, limited, false, recorded)
+			var abovePaths []bool
+			defer store.SetAddressPathHook(func(narrowed bool) { abovePaths = append(abovePaths, narrowed) })()
 			for _, scope := range limited {
 				for name, f := range readsFilters() {
 					for _, threads := range []bool{false, true} {
+						below, ok := recorded[readsKey{scope: scope, filter: name, threads: threads}]
+						if !ok {
+							t.Fatalf("missing recorded below-limit result for %s, %s, threads %v", scope, name, threads)
+						}
 						f.Scope, f.Limit = some.scopes[scope], 20
-						paths = nil
-						below := some.reads(f, threads)
+						abovePaths = nil
 						restore := store.SetMaxAddressMatches(9)
 						above := some.reads(f, threads)
 						restore()
+						paths := append(slices.Clone(below.paths), abovePaths...)
 						if !slices.Equal(paths, []bool{true, false}) {
 							t.Errorf("%s, %s: paths %v, want the visible messages, then the indexes", scope, name, paths)
 						}
-						if !slices.Equal(below.rows, above.rows) {
+						if !slices.Equal(below.reads.rows, above.rows) {
 							t.Errorf("%s, %s, threads %v: other rows over the limit", scope, name, threads)
 						}
 					}
