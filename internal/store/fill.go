@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -44,6 +45,11 @@ var ErrFillRunning = errors.New("a fill of this account is running")
 // ErrFillNotRunning is returned when a fill to cancel or finish has
 // already ended, or a fill to resume has not.
 var ErrFillNotRunning = errors.New("the fill is not running")
+
+// ErrFillSuperseded is returned when a running fill was stopped and
+// started again (resumed or switched on) while an older run was still in
+// flight: the older run stops without changing the new run's state.
+var ErrFillSuperseded = errors.New("the fill was stopped and started again")
 
 // ErrFillNotResumable is returned when resuming a fill that runs, ended
 // well or keeps running.
@@ -440,6 +446,94 @@ func (s *Store) UpdateFillFolder(ctx context.Context, ff *FillFolder) error {
 	return updateFillFolder(ctx, s.q, ff)
 }
 
+// FillRun identifies one run of a fill by its ID, its sealed password (a
+// fresh random nonce on every create, resume or switch-on) and its
+// RunStartedAt timestamp.
+type FillRun struct {
+	ID          int64
+	PasswordEnc []byte
+	StartedAt   *time.Time
+}
+
+// RunToken returns the token of f's current run.
+func (f *Fill) RunToken() FillRun {
+	var started *time.Time
+	if f.RunStartedAt != nil {
+		t := *f.RunStartedAt
+		started = &t
+	}
+	return FillRun{ID: f.ID, PasswordEnc: bytes.Clone(f.PasswordEnc), StartedAt: started}
+}
+
+func sameInstant(a, b *time.Time) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return a == nil || a.Equal(*b)
+}
+
+func matchFillRun(run FillRun, status string, passwordEnc []byte, startedAt *time.Time, allowCancelled bool) error {
+	if !sameInstant(run.StartedAt, startedAt) {
+		return ErrFillSuperseded
+	}
+	if status == FillRunning {
+		if bytes.Equal(run.PasswordEnc, passwordEnc) {
+			return nil
+		}
+		return ErrFillSuperseded
+	}
+	if status == FillCancelled && allowCancelled {
+		return nil
+	}
+	return ErrFillNotRunning
+}
+
+// lockFillRun locks the smtp_fills row of run in ctx's transaction (from
+// withTxSlot) and checks that it still stands for run.
+func lockFillRun(ctx context.Context, run FillRun, allowCancelled bool) error {
+	var (
+		status    string
+		enc       []byte
+		startedAt *time.Time
+	)
+	err := txFrom(ctx).QueryRow(ctx,
+		`SELECT status, password_enc, run_started_at FROM smtp_fills WHERE id = $1 FOR UPDATE`, run.ID,
+	).Scan(&status, &enc, &startedAt)
+	if isNoRows(err) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return matchFillRun(run, status, enc, startedAt, allowCancelled)
+}
+
+// CheckFillRun reports whether run is still the active run of its fill:
+// nil while it runs, ErrFillNotRunning if it was cancelled without a new
+// run, or ErrFillSuperseded if a new run replaced it.
+func (s *Store) CheckFillRun(ctx context.Context, run FillRun) error {
+	f, err := s.q.GetFill(ctx, run.ID)
+	if isNoRows(err) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return matchFillRun(run, f.Status, f.PasswordEnc, f.RunStartedAt, false)
+}
+
+// UpdateFillFolderForRun is UpdateFillFolder while run is still the fill's
+// active run.
+func (s *Store) UpdateFillFolderForRun(ctx context.Context, run FillRun, ff *FillFolder) error {
+	ctx = withTxSlot(ctx)
+	return s.inTx(ctx, func(q *db.Queries) error {
+		if err := lockFillRun(ctx, run, false); err != nil {
+			return err
+		}
+		return updateFillFolder(ctx, q, ff)
+	})
+}
+
 // SaveFillBatch is SaveBatch for a fill: it stores the messages and their
 // locations in the fill's archive folder and records ff (the server's UID
 // and the counts) in the same transaction, so a resume never repeats a
@@ -455,10 +549,30 @@ func (s *Store) UpdateFillFolder(ctx context.Context, ff *FillFolder) error {
 // the account's sync lock for writing), so the transaction takes only the
 // attestation fence.
 func (s *Store) SaveFillBatch(ctx context.Context, ff *FillFolder, metas []MessageMeta, locs []Location) (SaveResult, error) {
+	return s.saveFillBatch(ctx, nil, ff, metas, locs)
+}
+
+// SaveFillBatchForRun is SaveFillBatch for an active run: a batch in
+// flight when the fill is cancelled still commits what it copied, whereas
+// a batch whose fill was already resumed or switched on rolls back with
+// ErrFillSuperseded so the new run's folder state stays intact.
+func (s *Store) SaveFillBatchForRun(ctx context.Context, run FillRun, ff *FillFolder, metas []MessageMeta, locs []Location) (SaveResult, error) {
+	return s.saveFillBatch(ctx, &run, ff, metas, locs)
+}
+
+func (s *Store) saveFillBatch(ctx context.Context, run *FillRun, ff *FillFolder, metas []MessageMeta, locs []Location) (SaveResult, error) {
+	if run != nil {
+		ctx = withTxSlot(ctx)
+	}
 	before := ff.Counts
 	fillID := ff.FillID
 	res, _, err := s.saveIntoJournal(ctx, ff.FolderID, ff.FolderName, metas, locs, &fillID, nil,
 		func(q *db.Queries, res SaveResult, present int) error {
+			if run != nil {
+				if err := lockFillRun(ctx, *run, true); err != nil {
+					return err
+				}
+			}
 			ff.Counts = before
 			ff.Counts.Deleted += res.Skipped
 			ff.Counts.Present += present
@@ -655,22 +769,33 @@ func sortBatch(metas []MessageMeta, locs []Location) ([]MessageMeta, []Location)
 // transaction. A fill that was cancelled meanwhile stays cancelled:
 // ErrFillNotRunning.
 func (s *Store) FinishFill(ctx context.Context, id int64, status, errText string) error {
-	return s.finishFill(ctx, id, status, errText, false)
+	return s.finishFill(ctx, id, nil, status, errText, false)
 }
 
-// FinishFillUnhealthy is FinishFill, but a recurring fill's run counts as
-// a failure in its health whatever the status: a partial run that leaves
-// a folder stuck (a message over the size cap) must alert.
-func (s *Store) FinishFillUnhealthy(ctx context.Context, id int64, status, errText string) error {
-	return s.finishFill(ctx, id, status, errText, true)
+// FinishFillRun is FinishFill for a specific run; when unhealthy is true,
+// a recurring fill's run counts as a failure in its health whatever the
+// status (a partial run that leaves a folder stuck behind a message over
+// the size cap must alert). If the fill was stopped and resumed or
+// switched on meanwhile, it leaves the new run untouched and returns
+// ErrFillSuperseded.
+func (s *Store) FinishFillRun(ctx context.Context, run FillRun, status, errText string, unhealthy bool) error {
+	return s.finishFill(ctx, run.ID, &run, status, errText, unhealthy)
 }
 
-func (s *Store) finishFill(ctx context.Context, id int64, status, errText string, unhealthy bool) error {
+func (s *Store) finishFill(ctx context.Context, id int64, run *FillRun, status, errText string, unhealthy bool) error {
+	if run != nil {
+		ctx = withTxSlot(ctx)
+	}
 	var e *string
 	if errText != "" {
 		e = &errText
 	}
 	return s.inTx(ctx, func(q *db.Queries) error {
+		if run != nil {
+			if err := lockFillRun(ctx, *run, false); err != nil {
+				return err
+			}
+		}
 		keepRunning, err := q.FinishFill(ctx, db.FinishFillParams{ID: id, Status: status, Error: e})
 		if isNoRows(err) {
 			return ErrFillNotRunning
@@ -838,10 +963,16 @@ func (s *Store) SetFillInterval(ctx context.Context, id int64, interval *time.Du
 	})
 }
 
-// SetFillUnconfirmed records the trash and spam folders a run of a
-// recurring fill skipped.
-func (s *Store) SetFillUnconfirmed(ctx context.Context, id int64, folders []string) error {
-	return s.q.SetFillUnconfirmed(ctx, db.SetFillUnconfirmedParams{ID: id, Folders: nonNil(folders)})
+// SetFillUnconfirmedForRun records the trash and spam folders a run of a
+// recurring fill skipped, while run is still the fill's active run.
+func (s *Store) SetFillUnconfirmedForRun(ctx context.Context, run FillRun, folders []string) error {
+	ctx = withTxSlot(ctx)
+	return s.inTx(ctx, func(q *db.Queries) error {
+		if err := lockFillRun(ctx, run, false); err != nil {
+			return err
+		}
+		return q.SetFillUnconfirmed(ctx, db.SetFillUnconfirmedParams{ID: run.ID, Folders: nonNil(folders)})
+	})
 }
 
 // CancelFill stops a running fill, or a recurring fill between runs, and

@@ -212,6 +212,8 @@ type Filler struct {
 	// start, and a running one stops before the next message and stays
 	// running: it continues once space is freed. Its health is unchanged.
 	Storage *quota.Gate
+	// BeforeRun, if set, is called for tests at the start of Run.
+	BeforeRun func(fillID int64)
 
 	// limitRun replaces the run's time limit; a test seam.
 	limitRun func(context.Context) (context.Context, context.CancelFunc)
@@ -248,6 +250,9 @@ func (f *Filler) now() time.Time {
 // ErrFillBusy while the lock is held elsewhere or another fill of the
 // account runs.
 func (f *Filler) Run(ctx context.Context, fillID int64) (*store.Fill, error) {
+	if f.BeforeRun != nil {
+		f.BeforeRun(fillID)
+	}
 	fill, err := f.Store.GetFill(ctx, fillID)
 	if err != nil {
 		return nil, err
@@ -301,6 +306,7 @@ func (f *Filler) RunLocked(ctx context.Context, fillID int64) (*store.Fill, erro
 	if fill.Status != store.FillRunning {
 		return fill, store.ErrFillNotRunning
 	}
+	run := fill.RunToken()
 	if fill.KeepRunning {
 		// A recurring fill waits while its account is disabled: no run, no
 		// failure, no change of its health. (A removed account's fills were
@@ -330,11 +336,7 @@ func (f *Filler) RunLocked(ctx context.Context, fillID int64) (*store.Fill, erro
 		// Shown in the web UI and sent in alerts: an IMAP error's own text
 		// goes only to the log.
 		text := DescribeError(cause)
-		finish := f.Store.FinishFill
-		if stuck && status == store.FillPartial {
-			finish = f.Store.FinishFillUnhealthy
-		}
-		err := finish(context.WithoutCancel(ctx), fill.ID, status, text)
+		err := f.Store.FinishFillRun(context.WithoutCancel(ctx), run, status, text, stuck && status == store.FillPartial)
 		if err != nil && !errors.Is(err, store.ErrFillNotRunning) {
 			return nil, err
 		}
@@ -459,10 +461,14 @@ func (f *Filler) RunLocked(ctx context.Context, fillID int64) (*store.Fill, erro
 		selected = append(selected, src.Name)
 	}
 	if fill.Recurring() {
-		if err := f.Store.SetFillUnconfirmed(ctx, fill.ID, unconfirmed); err != nil {
-			if ctx.Err() != nil {
-				return stopped(nil, err)
-			}
+		switch err := f.Store.SetFillUnconfirmedForRun(ctx, run, unconfirmed); {
+		case errors.Is(err, store.ErrFillSuperseded):
+			return nil, err
+		case errors.Is(err, store.ErrFillNotRunning):
+			return end(store.FillCancelled, nil)
+		case err != nil && ctx.Err() != nil:
+			return stopped(nil, err)
+		case err != nil:
 			return end(store.FillFailed, err)
 		}
 	}
@@ -485,9 +491,11 @@ func (f *Filler) RunLocked(ctx context.Context, fillID int64) (*store.Fill, erro
 			conn = nc
 			log.Info("connected again after a broken connection", "redials", redial.n)
 		}
-		err := f.fillFolder(ctx, conn, fill, a.GroupID, now, name, &committed, log.With("folder", name))
+		err := f.fillFolder(ctx, conn, fill, run, a.GroupID, now, name, &committed, log.With("folder", name))
 		var st *StuckError
 		switch {
+		case errors.Is(err, store.ErrFillSuperseded):
+			return nil, err
 		case errors.Is(err, errFillCancelled):
 			return end(store.FillCancelled, nil)
 		case errors.Is(err, quota.ErrStorageFull):
@@ -516,7 +524,7 @@ func (f *Filler) RunLocked(ctx context.Context, fillID int64) (*store.Fill, erro
 // fillFolder copies what the fill's rule imports from one IMAP folder,
 // one transaction per batch of headers, with the progress. It adds the
 // batches it committed to committed.
-func (f *Filler) fillFolder(ctx context.Context, conn *imapsync.Conn, fill *store.Fill, group *int64, now time.Time, source string,
+func (f *Filler) fillFolder(ctx context.Context, conn *imapsync.Conn, fill *store.Fill, run store.FillRun, group *int64, now time.Time, source string,
 	committed *int, log *slog.Logger) (err error) {
 	ff, err := f.Store.FillFolder(ctx, fill, source)
 	if err != nil {
@@ -527,10 +535,12 @@ func (f *Filler) fillFolder(ctx context.Context, conn *imapsync.Conn, fill *stor
 	}
 	defer func() {
 		// Keep the folder's error for the report; the progress so far stays.
-		// A pause is not the folder's error.
-		if err != nil && !errors.Is(err, errFillCancelled) && !errors.Is(err, quota.ErrStorageFull) && ctx.Err() == nil {
+		// A pause or superseded run is not the folder's error.
+		if err != nil && !errors.Is(err, errFillCancelled) && !errors.Is(err, store.ErrFillSuperseded) &&
+			!errors.Is(err, quota.ErrStorageFull) && ctx.Err() == nil {
 			ff.Error = DescribeError(err)
-			if uerr := f.Store.UpdateFillFolder(context.WithoutCancel(ctx), ff); uerr != nil {
+			if uerr := f.Store.UpdateFillFolderForRun(context.WithoutCancel(ctx), run, ff); uerr != nil &&
+				!errors.Is(uerr, store.ErrFillSuperseded) && !errors.Is(uerr, store.ErrFillNotRunning) {
 				log.Error("record the folder's error", "err", uerr)
 			}
 		}
@@ -561,7 +571,10 @@ func (f *Filler) fillFolder(ctx context.Context, conn *imapsync.Conn, fill *stor
 	}
 	if len(headers) == 0 {
 		ff.Done = true
-		_, err := f.Store.SaveFillBatch(ctx, ff, nil, nil)
+		_, err := f.Store.SaveFillBatchForRun(ctx, run, ff, nil, nil)
+		if errors.Is(err, store.ErrFillNotRunning) {
+			return errFillCancelled
+		}
 		return err
 	}
 	for start := 0; start < len(headers); start += batch {
@@ -569,7 +582,7 @@ func (f *Filler) fillFolder(ctx context.Context, conn *imapsync.Conn, fill *stor
 			return err
 		}
 		chunk := headers[start:min(start+batch, len(headers))]
-		err := f.fillBatch(ctx, conn, fill, group, ff, &wm, lookup, now, chunk, start+len(chunk) == len(headers), log)
+		err := f.fillBatch(ctx, conn, fill, run, group, ff, &wm, lookup, now, chunk, start+len(chunk) == len(headers), log)
 		var stuck *StuckError
 		if err == nil || errors.As(err, &stuck) || errors.Is(err, quota.ErrStorageFull) {
 			*committed++ // fillBatch committed what came before the large message or the pause
@@ -580,12 +593,11 @@ func (f *Filler) fillFolder(ctx context.Context, conn *imapsync.Conn, fill *stor
 		if f.Progress != nil {
 			f.Progress(*ff)
 		}
-		st, err := f.Store.FillStatus(ctx, fill.ID)
-		if err != nil {
-			return err
-		}
-		if st == store.FillCancelled {
+		switch err := f.Store.CheckFillRun(ctx, run); {
+		case errors.Is(err, store.ErrFillNotRunning):
 			return errFillCancelled
+		case err != nil:
+			return err
 		}
 	}
 	c := ff.Counts
@@ -637,7 +649,7 @@ func (f *Filler) listHeaders(ctx context.Context, conn *imapsync.Conn, after uin
 // first leaves out, without fetching them, messages it imported before
 // (same Message-ID, INTERNALDATE and size): moved or seen again after a
 // rescan.
-func (f *Filler) fillBatch(ctx context.Context, conn *imapsync.Conn, fill *store.Fill, group *int64, ff *store.FillFolder, wm *watermark,
+func (f *Filler) fillBatch(ctx context.Context, conn *imapsync.Conn, fill *store.Fill, run store.FillRun, group *int64, ff *store.FillFolder, wm *watermark,
 	lookup *store.Lookup,
 	now time.Time, chunk []fillHeader, last bool, log *slog.Logger) error {
 	ids := make([]string, len(chunk))
@@ -761,7 +773,7 @@ func (f *Filler) fillBatch(ctx context.Context, conn *imapsync.Conn, fill *store
 	counted := next
 	err = saveRedoing(ctx, f.Blobs, lookup, metas, func() error {
 		next = counted
-		_, err := f.Store.SaveFillBatch(ctx, &next, metas, locs)
+		_, err := f.Store.SaveFillBatchForRun(ctx, run, &next, metas, locs)
 		return err
 	})
 	if err != nil {

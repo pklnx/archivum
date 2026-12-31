@@ -262,7 +262,8 @@ func TestClaimedFillShowsQueued(t *testing.T) {
 
 	close(release)
 	// Wait for idle: a runner tick may claim the new fill before the request
-	// queues it, so one more run follows, which takes the sync lock (#313).
+	// queues it (#313); the extra claim is skipped without taking the sync
+	// lock (#315), and Pending holds the account until that claim ends.
 	f.waitFill("journal", store.FillOK)
 }
 

@@ -1,11 +1,18 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +24,7 @@ import (
 	"github.com/pklnx/archivum/internal/imaptest"
 	"github.com/pklnx/archivum/internal/store"
 	"github.com/pklnx/archivum/internal/store/storetest"
+	"github.com/pklnx/archivum/internal/testwait"
 )
 
 func TestParseCutoff(t *testing.T) {
@@ -308,3 +316,193 @@ func TestAccountFillRecurring(t *testing.T) {
 		t.Errorf("switch on %v", d)
 	}
 }
+
+type progressHookWriter struct {
+	once sync.Once
+	fn   func()
+}
+
+func (w *progressHookWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "INBOX: scanned") {
+		w.once.Do(w.fn)
+	}
+	return len(p), nil
+}
+
+// logoutProxy forwards TCP connections to target and invokes onLogout once
+// when a client sends an IMAP LOGOUT command, before forwarding that line.
+func logoutProxy(t *testing.T, target string, onLogout func()) (string, int) {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = client.Close() }()
+				upstream, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer func() { _ = upstream.Close() }()
+				go func() { _, _ = io.Copy(client, upstream) }()
+				r := bufio.NewReader(client)
+				for {
+					line, err := r.ReadBytes('\n')
+					if len(line) > 0 {
+						if bytes.Contains(bytes.ToUpper(line), []byte(" LOGOUT")) {
+							onLogout()
+						}
+						if _, werr := upstream.Write(line); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+// TestAccountFillInterruptAfterRestart (#315): when a CLI fill is stopped
+// and resumed or switched on in the web UI and the terminal then receives
+// Ctrl-C, the command returns ErrFillSuperseded without failing the new
+// run, wiping its password or writing a data.fill_done entry.
+func TestAccountFillInterruptAfterRestart(t *testing.T) {
+	for _, tc := range []string{"resumed", "switched_on", "superseded_before_interrupt"} {
+		t.Run(tc, func(t *testing.T) {
+			st, url := storetest.NewWithURL(t)
+			t.Setenv(config.EnvDatabaseURL, url)
+			t.Setenv(config.EnvIMAPAllowedNetworks, "127.0.0.0/8")
+			key, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(config.EnvSecretKey, key)
+			t.Setenv(config.EnvDataDir, t.TempDir())
+			t.Setenv(config.EnvLogLevel, "error")
+			bg := context.Background()
+
+			u := imapmemserver.NewUser("alice@example.com", "secret")
+			imaptest.CreateMailboxes(t, u, "INBOX")
+			imaptest.AppendAt(t, u, "INBOX", []byte("Message-ID: <m@example.com>\r\nSubject: m\r\n\r\nbody\r\n"), time.Now().Add(-48*time.Hour))
+			host, port := imaptest.Start(t, u)
+			if err := runCmd(t, newAccountCmd(), "", "add-smtp", "journal", "--address", "archive@archive.test"); err != nil {
+				t.Fatal(err)
+			}
+			accs, err := st.ListAccountsByName(bg, "journal")
+			if err != nil || len(accs) != 1 {
+				t.Fatalf("journal account: %+v, %v", accs, err)
+			}
+			accID := accs[0].ID
+
+			tctx, stopTimeout := context.WithTimeout(bg, testwait.Limit(t))
+			defer stopTimeout()
+			ctx, cancel := context.WithCancel(tctx)
+			defer cancel()
+
+			var restarted atomicBool
+			var cancelOnce sync.Once
+			if tc == "superseded_before_interrupt" {
+				host, port = logoutProxy(t, net.JoinHostPort(host, strconv.Itoa(port)), func() {
+					if restarted.get() {
+						cancelOnce.Do(cancel)
+					}
+				})
+			}
+
+			wantPassword := []byte("new password")
+			seal := func(int64) ([]byte, error) { return bytes.Clone(wantPassword), nil }
+			w := &progressHookWriter{fn: func() {
+				fills, err := st.AccountFills(bg, accID)
+				if err != nil || len(fills) != 1 {
+					t.Errorf("AccountFills: %+v, %v", fills, err)
+					return
+				}
+				id := fills[0].ID
+				if err := st.CancelFill(bg, id); err != nil {
+					t.Errorf("CancelFill: %v", err)
+					return
+				}
+				if tc == "switched_on" {
+					err = st.SetFillRecurring(bg, id, nil, nil, seal)
+				} else {
+					err = st.ResumeFill(bg, id, seal)
+				}
+				if err != nil {
+					t.Errorf("restart fill: %v", err)
+					return
+				}
+				restarted.set(true)
+				if tc != "superseded_before_interrupt" {
+					cancel()
+				}
+			}}
+
+			r, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = pw.WriteString("secret\n")
+			_ = pw.Close()
+			old := os.Stdin
+			os.Stdin = r
+			defer func() { os.Stdin = old; _ = r.Close() }()
+
+			args := []string{"fill", "journal", "--host", host, "--port", strconv.Itoa(port), "--tls", "none", "--username", "alice@example.com", "--password-stdin"}
+			if tc == "superseded_before_interrupt" {
+				args = append(args, "--keep-running")
+			}
+			cmd := newAccountCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(w)
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			cmd.SetArgs(args)
+			runErr := cmd.ExecuteContext(ctx)
+
+			fills, err := st.AccountFills(bg, accID)
+			if err != nil || len(fills) != 1 {
+				t.Fatalf("AccountFills: %+v, %v", fills, err)
+			}
+			f := fills[0]
+			if !errors.Is(runErr, store.ErrFillSuperseded) {
+				t.Errorf("command error = %v, want ErrFillSuperseded", runErr)
+			}
+			wantRecurring := tc != "resumed"
+			if f.Status != store.FillRunning || f.KeepRunning != wantRecurring || f.Error != "" || !bytes.Equal(f.PasswordEnc, wantPassword) {
+				t.Errorf("restarted fill: status=%s keepRunning=%v error=%q pw=%q; want running, keepRunning=%v, no error and new password",
+					f.Status, f.KeepRunning, f.Error, f.PasswordEnc, wantRecurring)
+			}
+			var fillDone int
+			_ = st.ExportAudit(bg, store.AuditFilter{Since: time.Now().Add(-time.Hour), Until: time.Now().Add(time.Hour)},
+				func(rec store.AuditRecord) error {
+					if rec.Action == "data.fill_done" {
+						fillDone++
+					}
+					return nil
+				})
+			if fillDone != 0 {
+				t.Errorf("data.fill_done entries = %d, want 0", fillDone)
+			}
+		})
+	}
+}
+
+type atomicBool struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (b *atomicBool) set(v bool) { b.mu.Lock(); b.v = v; b.mu.Unlock() }
+func (b *atomicBool) get() bool  { b.mu.Lock(); defer b.mu.Unlock(); return b.v }

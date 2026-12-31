@@ -768,6 +768,21 @@ func (s *Store) DeleteExpiredSessions(ctx context.Context, idleCutoff time.Time)
 	return s.q.DeleteExpiredSessions(ctx, idleCutoff)
 }
 
+type txKey struct{}
+
+type txSlot struct{ tx pgx.Tx }
+
+func withTxSlot(ctx context.Context) context.Context {
+	return context.WithValue(ctx, txKey{}, &txSlot{})
+}
+
+func txFrom(ctx context.Context) pgx.Tx {
+	if s, _ := ctx.Value(txKey{}).(*txSlot); s != nil {
+		return s.tx
+	}
+	return nil
+}
+
 // inTx runs fn in a transaction. With an entry from WithAudit in ctx, the
 // entry is written after fn succeeded, in the same transaction. The
 // transaction runs on the pool, or on the dedicated connection of ctx
@@ -802,6 +817,9 @@ func (s *Store) inTx(ctx context.Context, fn func(*db.Queries) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if slot, _ := ctx.Value(txKey{}).(*txSlot); slot != nil {
+		slot.tx = tx
+	}
 	q := s.q.WithTx(tx)
 	if err := fn(q); err != nil {
 		return err

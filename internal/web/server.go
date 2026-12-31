@@ -138,6 +138,9 @@ type Server struct {
 	// beforePartStream, for tests, runs between the first and second pass of
 	// an attachment download.
 	beforePartStream func()
+	// aroundFillEnqueue, for tests, wraps the fill runner's Enqueue in
+	// requests that start, resume or switch on a fill.
+	aroundFillEnqueue func(ctx context.Context, fillID int64, enqueue func())
 	// smtpListen is ARCHIVUM_SMTP_LISTEN; empty when the SMTP server
 	// is off.
 	smtpListen string

@@ -273,7 +273,7 @@ func startFill(cmd *cobra.Command, a *app, acc *store.Account, fl fillFlags) err
 		return err
 	}
 	fmt.Fprintf(out, "fill %d started into %s\n", fill.ID, store.SMTPFolder)
-	return runFill(cmd, a, acc, blobs, sealer, fill.ID)
+	return runFill(cmd, a, acc, blobs, sealer, fill.ID, fill.RunToken(), fill.Recurring())
 }
 
 // trashSpamError asks to exclude or confirm trash and spam folders.
@@ -375,7 +375,7 @@ func resumeFill(cmd *cobra.Command, a *app, acc *store.Account, fl fillFlags) er
 		// Running, but its lock was free: the process that ran it died. It
 		// still has its password.
 		fmt.Fprintf(cmd.ErrOrStderr(), "fill %d was interrupted; continuing it\n", last.ID)
-		return runFill(cmd, a, acc, blobs, sealer, last.ID)
+		return runFill(cmd, a, acc, blobs, sealer, last.ID, last.RunToken(), last.Recurring())
 	case last.KeepRunning:
 		return fmt.Errorf("fill %d of %q keeps running; nothing to resume", last.ID, acc.Name)
 	case last.Status == store.FillOK:
@@ -390,12 +390,17 @@ func resumeFill(cmd *cobra.Command, a *app, acc *store.Account, fl fillFlags) er
 		return fmt.Errorf("login check failed: %w", err)
 	}
 	e := cliAccountTarget(cliTargeted("data.fill_resume"), acc)
-	seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(sealer, id, password) }
+	var enc []byte
+	seal := func(id int64) ([]byte, error) {
+		var err error
+		enc, err = archive.SealFillPassword(sealer, id, password)
+		return enc, err
+	}
 	if err := a.store.ResumeFill(withCLIAudit(cmd, e), last.ID, seal); err != nil {
 		return err
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "fill %d resumed\n", last.ID)
-	return runFill(cmd, a, acc, blobs, sealer, last.ID)
+	return runFill(cmd, a, acc, blobs, sealer, last.ID, store.FillRun{ID: last.ID, PasswordEnc: enc, StartedAt: last.RunStartedAt}, last.Recurring())
 }
 
 // keepFillRunning switches an ended fill on: it asks for the password,
@@ -465,7 +470,7 @@ func keepFillRunning(cmd *cobra.Command, a *app, acc *store.Account, fl fillFlag
 		return err
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "fill %d keeps running; its first run starts now\n", fill.ID)
-	return runFill(cmd, a, acc, blobs, sealer, fill.ID)
+	return runFill(cmd, a, acc, blobs, sealer, fill.ID, store.FillRun{ID: fill.ID}, true)
 }
 
 // changeFillInterval sets the interval of a recurring fill.
@@ -501,7 +506,8 @@ func changeFillInterval(cmd *cobra.Command, a *app, acc *store.Account, fl fillF
 
 // runFill runs a fill whose account lock the caller holds, prints the
 // result and records the end of a one-time fill in the audit log.
-func runFill(cmd *cobra.Command, a *app, acc *store.Account, blobs *blobstore.Store, sealer *crypto.Sealer, id int64) error {
+func runFill(cmd *cobra.Command, a *app, acc *store.Account, blobs *blobstore.Store, sealer *crypto.Sealer, id int64,
+	run store.FillRun, recurring bool) error {
 	ctx := cmd.Context()
 	bg := context.WithoutCancel(ctx)
 	out := cmd.ErrOrStderr()
@@ -526,14 +532,21 @@ func runFill(cmd *cobra.Command, a *app, acc *store.Account, blobs *blobstore.St
 		// server goes on with it once space is freed.
 		return pausedError(ctx, a, err, -1, "the fill stays running; the web server continues it")
 	}
+	if errors.Is(err, store.ErrFillSuperseded) {
+		return err
+	}
 	if err != nil && ctx.Err() != nil {
-		if fill != nil && fill.Recurring() {
+		if fill != nil {
+			run = fill.RunToken()
+			recurring = fill.Recurring()
+		}
+		if recurring {
 			// A recurring fill stays running with its password: the web
 			// server continues the run.
 			return errors.New("interrupted; the web server continues the fill's run")
 		}
 		// Ctrl-C: the fill ends here; --resume continues it.
-		if ferr := a.store.FinishFill(bg, id, store.FillFailed, "interrupted"); ferr != nil && !errors.Is(ferr, store.ErrFillNotRunning) {
+		if ferr := a.store.FinishFillRun(bg, run, store.FillFailed, "interrupted", false); ferr != nil && !errors.Is(ferr, store.ErrFillNotRunning) {
 			return ferr
 		}
 		fill, err = a.store.GetFill(bg, id)

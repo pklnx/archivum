@@ -70,11 +70,14 @@ func newManageFixtureOpts(t *testing.T, roles map[string]imap.MailboxAttr, sched
 type manageOptions struct {
 	roles map[string]imap.MailboxAttr
 	sched archive.Schedule
-	// Test hooks of the runners, set before they run.
-	beforeSync func(ctx context.Context, id int64)
-	afterSync  func()
-	beforeRun  func(ctx context.Context, fillID int64)
-	afterRun   func()
+	// Test hooks of the runners and server, set before they run.
+	beforeSync        func(ctx context.Context, id int64)
+	afterSync         func()
+	beforeRun         func(ctx context.Context, fillID int64)
+	afterRun          func()
+	fillerBeforeRun   func(fillID int64)
+	fillerProgress    func(store.FillFolder)
+	aroundFillEnqueue func(ctx context.Context, fillID int64, enqueue func())
 }
 
 func newManageFixtureWith(t *testing.T, o manageOptions, users ...*imapmemserver.User) *manageFixture {
@@ -111,8 +114,16 @@ func newManageFixtureWith(t *testing.T, o manageOptions, users ...*imapmemserver
 	syncer := &archive.Syncer{Store: st, Blobs: blobs, Sealer: sealer, Logger: log, IMAP: imapSettings}
 	runner := &archive.Runner{Syncer: syncer, Schedule: sched, CheckEvery: 10 * time.Millisecond,
 		BeforeSync: o.beforeSync, AfterSync: afterSync}
-	fills := &archive.FillRunner{Filler: &archive.Filler{Store: st, Blobs: blobs, Sealer: sealer, Logger: log, IMAP: imapSettings}, Schedule: sched, CheckEvery: 10 * time.Millisecond,
-		BeforeRun: o.beforeRun, AfterRun: afterRun}
+	fills := &archive.FillRunner{
+		Filler: &archive.Filler{
+			Store: st, Blobs: blobs, Sealer: sealer, Logger: log, IMAP: imapSettings,
+			BeforeRun: o.fillerBeforeRun, Progress: o.fillerProgress,
+		},
+		Schedule:   sched,
+		CheckEvery: 10 * time.Millisecond,
+		BeforeRun:  o.beforeRun,
+		AfterRun:   afterRun,
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &manageFixture{t: t, st: st, dbURL: dbURL, blobs: blobs, runnerDone: make(chan struct{}), changed: changed}
 	fillsDone := make(chan struct{})
@@ -125,6 +136,7 @@ func newManageFixtureWith(t *testing.T, o manageOptions, users ...*imapmemserver
 		f.host, f.port = imaptest.Start(t, users...)
 	}
 	s := New(st, blobs, log, Options{AllowedHosts: []string{"127.0.0.1"}, Syncer: syncer, Runner: runner, Fills: fills})
+	s.aroundFillEnqueue = o.aroundFillEnqueue
 	f.server = s
 	f.srv = httptest.NewServer(loggedIn(t, st, s.Handler()))
 	t.Cleanup(f.srv.Close)
