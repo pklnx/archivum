@@ -52,8 +52,11 @@ var defaultPool = newTemplatePool()
 //
 //	func TestMain(m *testing.M) { os.Exit(storetest.Main(m)) }
 //
-// Cleanup runs on normal exit and on panic; any template drop error is
-// written to os.Stderr and forces a non-zero exit code.
+// Cleanup runs when m.Run returns (on both passing and failing runs); any
+// template drop error is written to os.Stderr and forces a non-zero exit
+// code. If a test panics, the process exits in the test's goroutine without
+// running Main's deferred cleanup; the template stays behind until the next
+// run's orphan reaper removes it.
 func Main(m *testing.M) int {
 	return defaultPool.runMain(m.Run, os.Stderr)
 }
@@ -169,8 +172,10 @@ func (p *templatePool) initTemplate(tb testing.TB, base string, e *templateEntry
 	}
 
 	// Register the template and keeper for cleanup immediately after CREATE
-	// DATABASE so a failed migration, panic, or wait error still drops it at
-	// process exit while keeping the advisory lock held until cleanup runs.
+	// DATABASE so a failed migration or wait error still drops it when Main
+	// cleans up, while keeping the advisory lock held until cleanup runs (if
+	// the process panics or is killed, the advisory lock releases on exit and
+	// the next run's orphan reaper drops it).
 	e.mu.Lock()
 	e.name = tplName
 	e.keeper = keeper
@@ -381,13 +386,13 @@ func orphansToReap(dbs []pgDatabase, baseOID int64) []orphanCandidate {
 		if err != nil {
 			continue
 		}
-		lockVal, err := strconv.ParseUint(m[2], 16, 32)
+		lockVal, err := strconv.ParseUint(m[2], 16, 31)
 		if err != nil {
 			continue
 		}
 		switch {
 		case tplBaseOID == baseOID:
-			out = append(out, orphanCandidate{name: d.name, needsLock: true, lockID: int32(lockVal)}) //nolint:gosec // 32-bit hex to int4 lock key
+			out = append(out, orphanCandidate{name: d.name, needsLock: true, lockID: int32(lockVal)}) //nolint:gosec // 31-bit value fits non-negative int32
 		case !liveOIDs[tplBaseOID]:
 			out = append(out, orphanCandidate{name: d.name})
 		}

@@ -107,39 +107,47 @@ func TestTemplateCopyResetsOfflineFeed(t *testing.T) {
 }
 
 // TestTemplateCleanupAndOrphanReaper verifies:
-// (a) normal cleanup drops the template from pg_database, and runMain writes
+//   - normal cleanup drops the template from pg_database, and runMain writes
 //     cleanup errors to stderr and returns a non-zero exit code;
-// (b) a failed template migration still registers the template for cleanup
+//   - a failed template migration still registers the template for cleanup
 //     and caches the error so subsequent calls fail immediately without
 //     rebuilding;
-// (c) the orphan reaper drops unlocked templates of the same maintenance DB
+//   - the orphan reaper drops unlocked templates of the same maintenance DB
 //     and templates whose maintenance DB was dropped, while sparing locked
 //     live templates (held on a different connection than the reaper's),
-//     templates of other live maintenance databases, and OID-prefix / LIKE
-//     lookalike names.
+//     templates of other live maintenance databases, OID-prefix / LIKE
+//     lookalike names, and lock IDs above 31 bits (which this package never
+//     creates).
 //
 // Counter-proofs, each fails:
-// - skip dropTemplate in templatePool.cleanup: template remains in pg_database;
-// - omit the pg_try_advisory_lock check in reapOrphans: live locked template
-//   is dropped;
-// - replace templateNameRE with a LIKE prefix match (e.g.
-//   mailarchive_tpl_<base_oid>_%): lookalike database is dropped.
+//   - skip dropTemplate in templatePool.cleanup: template remains in pg_database;
+//   - omit the pg_try_advisory_lock check in reapOrphans: live locked template
+//     is dropped;
+//   - replace templateNameRE with a LIKE prefix match (e.g.
+//     mailarchive_tpl_<base_oid>_%): lookalike database is dropped;
+//   - parse the lock ID with bit size 32 instead of 31 in orphansToReap: a
+//     name with a lock ID above 31 bits is reaped instead of spared.
 func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 	t.Run("orphansToReap unit", func(t *testing.T) {
 		dbs := []pgDatabase{
 			{oid: 16384, name: "mailarchive", owned: true},
 			{oid: 163841, name: "other_maint", owned: true},
-			// Same base OID -> reap with advisory-lock check.
+			// Same base OID (valid 31-bit lock IDs, including max 2^31-1) -> reap with advisory-lock check.
 			{oid: 20001, name: "mailarchive_tpl_16384_01234567", owned: true},
-			// OID-prefix collision with another live maintenance DB -> spare.
-			{oid: 20002, name: "mailarchive_tpl_163841_deadbeef", owned: true},
+			{oid: 20010, name: "mailarchive_tpl_16384_7fffffff", owned: true},
+			// OID-prefix collision with another live maintenance DB (valid 31-bit ID) -> spare.
+			{oid: 20002, name: "mailarchive_tpl_163841_12345678", owned: true},
 			// Dropped maintenance DB (OID 99999 not in dbs) -> reap directly.
 			{oid: 20003, name: "mailarchive_tpl_99999_00abcdef", owned: true},
+			// Lock IDs above 31 bits (this package never creates them) -> spare.
+			{oid: 20011, name: "mailarchive_tpl_16384_80000000", owned: true},
+			{oid: 20012, name: "mailarchive_tpl_16384_deadbeef", owned: true},
+			{oid: 20013, name: "mailarchive_tpl_99999_deadbeef", owned: true},
 			// Owned by another role -> spare.
 			{oid: 20004, name: "mailarchive_tpl_16384_00000001", owned: false},
 			{oid: 20005, name: "mailarchive_tpl_99999_00000002", owned: false},
 			// Non-matching names -> spare.
-			{oid: 20006, name: "mailarchive_tpl_16384x_deadbeef", owned: true},
+			{oid: 20006, name: "mailarchive_tpl_16384x_12345678", owned: true},
 			{oid: 20007, name: "mailarchive_tpl_16384_012345678", owned: true},
 			{oid: 20008, name: "mailarchive_tpl_16384_0123456G", owned: true},
 			{oid: 20009, name: "mailarchive_test_aabbccddeeff", owned: true},
@@ -147,6 +155,7 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		got := orphansToReap(dbs, 16384)
 		want := []orphanCandidate{
 			{name: "mailarchive_tpl_16384_01234567", needsLock: true, lockID: 0x01234567},
+			{name: "mailarchive_tpl_16384_7fffffff", needsLock: true, lockID: 0x7fffffff},
 			{name: "mailarchive_tpl_99999_00abcdef", needsLock: false, lockID: 0},
 		}
 		if len(got) != len(want) {
@@ -360,6 +369,10 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		lookalike := fmt.Sprintf("mailarchive_tpl_%dx_%08x", baseOID, randomLockID())
 		createTempDB(lookalike)
 
+		// 6. Lock ID above 31 bits (this package never creates such a name) -> must be spared.
+		highBitSameBase := fmt.Sprintf("mailarchive_tpl_%d_80000000", baseOID)
+		createTempDB(highBitSameBase)
+
 		if err := reapOrphans(ctx, reaperConn, baseOID); err != nil {
 			t.Fatalf("reapOrphans: %v", err)
 		}
@@ -378,6 +391,9 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		}
 		if !dbExists(t, admin, lookalike) {
 			t.Errorf("lookalike database %s was wrongly reaped", lookalike)
+		}
+		if !dbExists(t, admin, highBitSameBase) {
+			t.Errorf("above-31-bit database %s was wrongly reaped", highBitSameBase)
 		}
 	})
 }
