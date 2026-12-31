@@ -233,7 +233,7 @@ func (p *templatePool) newWithURL(t *testing.T, base string) (*store.Store, stri
 		t.Fatalf("create database from template %s: %v", tplName, err)
 	}
 	t.Cleanup(func() {
-		_, _ = admin.Exec(ctx, "DROP DATABASE "+pgx.Identifier{copyName}.Sanitize()+" WITH (FORCE)")
+		cleanupTestDB(ctx, t, admin, copyName)
 		_ = admin.Close(ctx)
 	})
 
@@ -317,6 +317,27 @@ func dropTemplateOn(ctx context.Context, exec pgExecer, name string) error {
 		_, err = exec.Exec(ctx, "DROP DATABASE IF EXISTS "+ident+" WITH (FORCE)")
 	}
 	return err
+}
+
+// dropTestDBOn drops a per-test database with DROP DATABASE IF EXISTS ... WITH
+// (FORCE) first (so open test sessions are terminated) and retries once with a
+// plain DROP DATABASE IF EXISTS only on SQLSTATE 42501
+// (insufficient_privilege), so a CREATEDB-only role lets PostgreSQL stop any
+// autovacuum worker in the copy itself.
+func dropTestDBOn(ctx context.Context, exec pgExecer, name string) error {
+	ident := pgx.Identifier{name}.Sanitize()
+	_, err := exec.Exec(ctx, "DROP DATABASE IF EXISTS "+ident+" WITH (FORCE)")
+	if isInsufficientPrivilege(err) {
+		_, err = exec.Exec(ctx, "DROP DATABASE IF EXISTS "+ident)
+	}
+	return err
+}
+
+func cleanupTestDB(ctx context.Context, tb testing.TB, exec pgExecer, name string) {
+	tb.Helper()
+	if err := dropTestDBOn(ctx, exec, name); err != nil {
+		tb.Errorf("drop test database %s: %v", name, err)
+	}
 }
 
 func waitForNoSessions(ctx context.Context, conn *pgx.Conn, datname string, limit time.Duration) error {
@@ -471,6 +492,11 @@ func isObjectInUse(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "55006"
 }
 
+func isInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
+}
+
 func isUndefinedDatabase(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "3D000"
@@ -535,7 +561,7 @@ func NewUnmigrated(t *testing.T) string {
 		t.Fatalf("create database: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = admin.Exec(ctx, "DROP DATABASE "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+		cleanupTestDB(ctx, t, admin, name)
 		_ = admin.Close(ctx)
 	})
 

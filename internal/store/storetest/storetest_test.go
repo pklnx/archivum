@@ -114,12 +114,28 @@ func (f fakeExecFunc) Exec(ctx context.Context, sql string, args ...any) (pgconn
 	return f(ctx, sql, args...)
 }
 
+type fakeTB struct {
+	testing.TB
+	errors []string
+}
+
+func (f *fakeTB) Helper() {}
+
+func (f *fakeTB) Errorf(format string, args ...any) {
+	f.errors = append(f.errors, fmt.Sprintf(format, args...))
+}
+
 // TestTemplateCleanupAndOrphanReaper verifies:
 //   - normal cleanup drops the template from pg_database, and runMain writes
 //     cleanup errors to stderr and returns a non-zero exit code;
 //   - dropTemplate tries a plain DROP DATABASE IF EXISTS first (so a
 //     CREATEDB-only role succeeds even while an autovacuum worker is in the
 //     template) and retries WITH (FORCE) only on SQLSTATE 55006;
+//   - dropTestDBOn tries DROP DATABASE IF EXISTS ... WITH (FORCE) first (so
+//     open test sessions are terminated) and retries once with a plain
+//     DROP DATABASE IF EXISTS only on SQLSTATE 42501 (so a CREATEDB-only role
+//     succeeds even while an autovacuum worker is in the copy), and
+//     cleanupTestDB reports drop errors via tb.Errorf;
 //   - a failed template migration still registers the template for cleanup
 //     and caches the error so subsequent calls fail immediately without
 //     rebuilding;
@@ -135,7 +151,11 @@ func (f fakeExecFunc) Exec(ctx context.Context, sql string, args ...any) (pgconn
 //   - pass WITH (FORCE) on the first statement in dropTemplateOn, or omit the
 //     55006 WITH (FORCE) retry, or retry WITH (FORCE) on non-55006 errors:
 //     dropTemplate subtests fail;
-//   - omit the pg_try_advisory_lock check in reapOrphans: live locked template
+//   - try plain DROP DATABASE first in dropTestDBOn, or omit the 42501 plain
+//     retry, or retry on non-42501 errors, or ignore the error in
+//     cleanupTestDB: dropTestDB unit fails;
+//   - connect lockHolder to base instead of the subtest's maintenance DB (or
+//     omit the pg_try_advisory_lock check in reapOrphans): live locked template
 //     is dropped;
 //   - replace templateNameRE with a LIKE prefix match (e.g.
 //     mailarchive_tpl_<base_oid>_%): lookalike database is dropped;
@@ -235,6 +255,95 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		}
 		if !slices.Equal(calls, []string{plainDrop}) {
 			t.Fatalf("non-55006 calls = %q, want %q", calls, []string{plainDrop})
+		}
+	})
+
+	t.Run("dropTestDB unit", func(t *testing.T) {
+		ctx := context.Background()
+		const (
+			dbName    = "mailarchive_test_aabbccddeeff"
+			forceDrop = `DROP DATABASE IF EXISTS "mailarchive_test_aabbccddeeff" WITH (FORCE)`
+			plainDrop = `DROP DATABASE IF EXISTS "mailarchive_test_aabbccddeeff"`
+		)
+
+		// WITH (FORCE) runs first and succeeds without a plain fallback.
+		var calls []string
+		err := dropTestDBOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			return pgconn.CommandTag{}, nil
+		}), dbName)
+		if err != nil {
+			t.Fatalf("force drop err = %v, want nil", err)
+		}
+		if !slices.Equal(calls, []string{forceDrop}) {
+			t.Fatalf("force drop calls = %q, want %q", calls, []string{forceDrop})
+		}
+
+		// SQLSTATE 42501 retries once with plain DROP DATABASE and succeeds
+		// (matching a CREATEDB-only role while autovacuum runs in the copy).
+		calls = nil
+		err = dropTestDBOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			if len(calls) == 1 {
+				return pgconn.CommandTag{}, &pgconn.PgError{Code: "42501", Message: "permission denied to terminate process"}
+			}
+			return pgconn.CommandTag{}, nil
+		}), dbName)
+		if err != nil {
+			t.Fatalf("42501 retry success err = %v, want nil", err)
+		}
+		if !slices.Equal(calls, []string{forceDrop, plainDrop}) {
+			t.Fatalf("42501 retry success calls = %q, want %q", calls, []string{forceDrop, plainDrop})
+		}
+
+		// SQLSTATE 42501 retries once with plain DROP DATABASE and returns the
+		// retry's error if the plain drop also fails (e.g. 55006 from another
+		// role's open session).
+		calls = nil
+		err = dropTestDBOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			if len(calls) == 1 {
+				return pgconn.CommandTag{}, &pgconn.PgError{Code: "42501", Message: "permission denied to terminate process"}
+			}
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "55006", Message: "database is being accessed by other users"}
+		}), dbName)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55006" {
+			t.Fatalf("42501 retry failure err = %v, want PgError 55006", err)
+		}
+		if !slices.Equal(calls, []string{forceDrop, plainDrop}) {
+			t.Fatalf("42501 retry failure calls = %q, want %q", calls, []string{forceDrop, plainDrop})
+		}
+
+		// Non-42501 errors are returned directly without retrying plain drop.
+		calls = nil
+		err = dropTestDBOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "55006", Message: "database is being accessed by other users"}
+		}), dbName)
+		pgErr = nil
+		if !errors.As(err, &pgErr) || pgErr.Code != "55006" {
+			t.Fatalf("non-42501 err = %v, want PgError 55006", err)
+		}
+		if !slices.Equal(calls, []string{forceDrop}) {
+			t.Fatalf("non-42501 calls = %q, want %q", calls, []string{forceDrop})
+		}
+
+		// cleanupTestDB reports no error on success and calls tb.Errorf on failure.
+		var okTB fakeTB
+		cleanupTestDB(ctx, &okTB, fakeExecFunc(func(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+			return pgconn.CommandTag{}, nil
+		}), dbName)
+		if len(okTB.errors) != 0 {
+			t.Fatalf("cleanupTestDB on success reported %q, want none", okTB.errors)
+		}
+
+		var failTB fakeTB
+		cleanupTestDB(ctx, &failTB, fakeExecFunc(func(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "55006", Message: "database is being accessed by other users"}
+		}), dbName)
+		if len(failTB.errors) != 1 || !strings.Contains(failTB.errors[0], dbName) || !strings.Contains(failTB.errors[0], "55006") {
+			t.Fatalf("cleanupTestDB on error reported %q, want 1 error mentioning %s and 55006", failTB.errors, dbName)
 		}
 	})
 
@@ -399,12 +508,7 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 	})
 
 	t.Run("orphan reaper in postgres", func(t *testing.T) {
-		var baseOID int64
-		if err := admin.QueryRow(ctx, `SELECT oid::bigint FROM pg_database WHERE datname = current_database()`).Scan(&baseOID); err != nil {
-			t.Fatal(err)
-		}
-
-		createTempDB := func(name string) int64 {
+		createTempDB := func(name string) {
 			t.Helper()
 			if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
 				t.Fatalf("create %s: %v", name, err)
@@ -414,6 +518,10 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 					t.Errorf("drop %s: %v", name, err)
 				}
 			})
+		}
+		createTempDBWithOID := func(name string) int64 {
+			t.Helper()
+			createTempDB(name)
 			var oid int64
 			if err := admin.QueryRow(ctx, `SELECT oid::bigint FROM pg_database WHERE datname = $1`, name).Scan(&oid); err != nil {
 				t.Fatalf("oid of %s: %v", name, err)
@@ -421,11 +529,25 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 			return oid
 		}
 
+		suffix := make([]byte, 4)
+		_, _ = rand.Read(suffix)
+		tag := hex.EncodeToString(suffix)
+
+		// Give this subtest its own maintenance DB so other test processes'
+		// reapers ignore its templates. Registered before connectBase so LIFO
+		// cleanup closes lockHolder and reaperConn before dropping it.
+		maintName := "mailarchive_test_reaperbase_" + tag
+		baseOID := createTempDBWithOID(maintName)
+		maintURL, err := withDBName(base, maintName)
+		if err != nil {
+			t.Fatal(err)
+		}
+
 		// Hold the live template's advisory lock on a dedicated connection
 		// distinct from the reaper's connection (session advisory locks are
 		// reentrant within the same session).
-		lockHolder := connectBase(t, base)
-		reaperConn := connectBase(t, base)
+		lockHolder := connectBase(t, maintURL)
+		reaperConn := connectBase(t, maintURL)
 
 		var liveLockID int32
 		var locked bool
@@ -450,10 +572,6 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 			orphanLockID = randomLockID()
 		}
 
-		suffix := make([]byte, 4)
-		_, _ = rand.Read(suffix)
-		tag := hex.EncodeToString(suffix)
-
 		// 1. Unlocked same-base orphan -> must be dropped.
 		orphanSameBase := fmt.Sprintf("mailarchive_tpl_%d_%08x", baseOID, orphanLockID)
 		createTempDB(orphanSameBase)
@@ -463,13 +581,14 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		createTempDB(liveSameBase)
 
 		// 3. Template belonging to another live maintenance DB -> must be spared.
-		otherLiveOID := createTempDB("mailarchive_test_livebase_" + tag)
+		otherLiveOID := createTempDBWithOID("mailarchive_test_livebase_" + tag)
 		tplOfOtherLive := fmt.Sprintf("mailarchive_tpl_%d_%08x", otherLiveOID, randomLockID())
 		createTempDB(tplOfOtherLive)
 
 		// 4. Template whose maintenance DB was dropped -> must be dropped.
+		//    Do not read its OID back: another reaper may remove it in between.
 		droppedBaseName := "mailarchive_test_dropbase_" + tag
-		droppedBaseOID := createTempDB(droppedBaseName)
+		droppedBaseOID := createTempDBWithOID(droppedBaseName)
 		if _, err := admin.Exec(ctx, "DROP DATABASE "+pgx.Identifier{droppedBaseName}.Sanitize()+" WITH (FORCE)"); err != nil {
 			t.Fatalf("drop temp base %s: %v", droppedBaseName, err)
 		}
