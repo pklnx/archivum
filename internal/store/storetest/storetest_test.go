@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestMain(m *testing.M) {
@@ -106,9 +108,18 @@ func TestTemplateCopyResetsOfflineFeed(t *testing.T) {
 	}
 }
 
+type fakeExecFunc func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+
+func (f fakeExecFunc) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return f(ctx, sql, args...)
+}
+
 // TestTemplateCleanupAndOrphanReaper verifies:
 //   - normal cleanup drops the template from pg_database, and runMain writes
 //     cleanup errors to stderr and returns a non-zero exit code;
+//   - dropTemplate tries a plain DROP DATABASE IF EXISTS first (so a
+//     CREATEDB-only role succeeds even while an autovacuum worker is in the
+//     template) and retries WITH (FORCE) only on SQLSTATE 55006;
 //   - a failed template migration still registers the template for cleanup
 //     and caches the error so subsequent calls fail immediately without
 //     rebuilding;
@@ -121,6 +132,9 @@ func TestTemplateCopyResetsOfflineFeed(t *testing.T) {
 //
 // Counter-proofs, each fails:
 //   - skip dropTemplate in templatePool.cleanup: template remains in pg_database;
+//   - pass WITH (FORCE) on the first statement in dropTemplateOn, or omit the
+//     55006 WITH (FORCE) retry, or retry WITH (FORCE) on non-55006 errors:
+//     dropTemplate subtests fail;
 //   - omit the pg_try_advisory_lock check in reapOrphans: live locked template
 //     is dropped;
 //   - replace templateNameRE with a LIKE prefix match (e.g.
@@ -165,6 +179,62 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 			if got[i] != want[i] {
 				t.Fatalf("orphansToReap[%d] = %+v, want %+v", i, got[i], want[i])
 			}
+		}
+	})
+
+	t.Run("dropTemplate unit", func(t *testing.T) {
+		ctx := context.Background()
+		const (
+			plainDrop = `DROP DATABASE IF EXISTS "mailarchive_tpl_16384_01234567"`
+			forceDrop = `DROP DATABASE IF EXISTS "mailarchive_tpl_16384_01234567" WITH (FORCE)`
+		)
+
+		// Plain drop succeeds without WITH (FORCE), matching a CREATEDB-only
+		// role while an autovacuum worker is in the template (where WITH (FORCE)
+		// fails with 42501).
+		var calls []string
+		err := dropTemplateOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			if strings.Contains(sql, "WITH (FORCE)") {
+				return pgconn.CommandTag{}, &pgconn.PgError{Code: "42501", Message: "permission denied to terminate process"}
+			}
+			return pgconn.CommandTag{}, nil
+		}), "mailarchive_tpl_16384_01234567")
+		if err != nil {
+			t.Fatalf("plain drop err = %v, want nil", err)
+		}
+		if !slices.Equal(calls, []string{plainDrop}) {
+			t.Fatalf("plain drop calls = %q, want %q", calls, []string{plainDrop})
+		}
+
+		// SQLSTATE 55006 (object_in_use) retries once WITH (FORCE).
+		calls = nil
+		err = dropTemplateOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			if len(calls) == 1 {
+				return pgconn.CommandTag{}, &pgconn.PgError{Code: "55006", Message: "database is being accessed by other users"}
+			}
+			return pgconn.CommandTag{}, nil
+		}), "mailarchive_tpl_16384_01234567")
+		if err != nil {
+			t.Fatalf("55006 fallback err = %v, want nil", err)
+		}
+		if !slices.Equal(calls, []string{plainDrop, forceDrop}) {
+			t.Fatalf("55006 fallback calls = %q, want %q", calls, []string{plainDrop, forceDrop})
+		}
+
+		// Non-55006 errors are returned directly without retrying WITH (FORCE).
+		calls = nil
+		err = dropTemplateOn(ctx, fakeExecFunc(func(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+			calls = append(calls, sql)
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "42501", Message: "must be owner of database"}
+		}), "mailarchive_tpl_16384_01234567")
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("non-55006 err = %v, want PgError 42501", err)
+		}
+		if !slices.Equal(calls, []string{plainDrop}) {
+			t.Fatalf("non-55006 calls = %q, want %q", calls, []string{plainDrop})
 		}
 	})
 
@@ -223,7 +293,9 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		}
 		t.Cleanup(func() {
 			if leaked != "" {
-				_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{leaked}.Sanitize()+" WITH (FORCE)")
+				if err := dropTemplate(context.Background(), admin, leaked); err != nil {
+					t.Errorf("drop leaked template %s: %v", leaked, err)
+				}
 			}
 		})
 		var stderr bytes.Buffer
@@ -266,7 +338,9 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 			t.Fatal("failed template was not registered for cleanup")
 		}
 		t.Cleanup(func() {
-			_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{tplName}.Sanitize()+" WITH (FORCE)")
+			if err := dropTemplate(context.Background(), admin, tplName); err != nil {
+				t.Errorf("drop failed template %s: %v", tplName, err)
+			}
 		})
 		if !dbExists(t, admin, tplName) {
 			t.Fatalf("template %s missing before cleanup", tplName)
@@ -288,6 +362,42 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		}
 	})
 
+	t.Run("dropTemplate forces on 55006 in postgres", func(t *testing.T) {
+		suffix := make([]byte, 4)
+		_, _ = rand.Read(suffix)
+		busyName := "mailarchive_test_busy_" + hex.EncodeToString(suffix)
+		if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{busyName}.Sanitize()); err != nil {
+			t.Fatalf("create %s: %v", busyName, err)
+		}
+		t.Cleanup(func() {
+			cctx := context.Background()
+			_ = waitForNoSessions(cctx, admin, busyName, defaultWaitLimit)
+			if err := dropTemplate(cctx, admin, busyName); err != nil {
+				t.Errorf("cleanup %s: %v", busyName, err)
+			}
+		})
+
+		busyURL, err := withDBName(base, busyName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		busyConn, err := pgx.Connect(ctx, busyURL)
+		if err != nil {
+			t.Fatalf("connect %s: %v", busyName, err)
+		}
+		t.Cleanup(func() { _ = busyConn.Close(context.Background()) })
+
+		if err := dropTemplate(ctx, admin, busyName); err != nil {
+			t.Fatalf("dropTemplate on busy database %s: %v", busyName, err)
+		}
+		if dbExists(t, admin, busyName) {
+			t.Fatalf("busy database %s still exists after dropTemplate", busyName)
+		}
+		if err := busyConn.Ping(ctx); err == nil {
+			t.Fatalf("expected session on %s to be terminated by WITH (FORCE)", busyName)
+		}
+	})
+
 	t.Run("orphan reaper in postgres", func(t *testing.T) {
 		var baseOID int64
 		if err := admin.QueryRow(ctx, `SELECT oid::bigint FROM pg_database WHERE datname = current_database()`).Scan(&baseOID); err != nil {
@@ -300,7 +410,9 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 				t.Fatalf("create %s: %v", name, err)
 			}
 			t.Cleanup(func() {
-				_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+				if err := dropTemplate(context.Background(), admin, name); err != nil {
+					t.Errorf("drop %s: %v", name, err)
+				}
 			})
 			var oid int64
 			if err := admin.QueryRow(ctx, `SELECT oid::bigint FROM pg_database WHERE datname = $1`, name).Scan(&oid); err != nil {
@@ -370,7 +482,7 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 		createTempDB(lookalike)
 
 		// 6. Lock ID above 31 bits (this package never creates such a name) -> must be spared.
-		highBitSameBase := fmt.Sprintf("mailarchive_tpl_%d_80000000", baseOID)
+		highBitSameBase := fmt.Sprintf("mailarchive_tpl_%d_%08x", baseOID, uint32(randomLockID())|0x80000000)
 		createTempDB(highBitSameBase)
 
 		if err := reapOrphans(ctx, reaperConn, baseOID); err != nil {
@@ -400,11 +512,16 @@ func TestTemplateCleanupAndOrphanReaper(t *testing.T) {
 
 // TestTemplateWorksWithCreatedbOnlyRole verifies that template setup,
 // migration, disallowing connections, copying, resetting offline_feed, and
-// cleanup all work with a non-superuser role that only has CREATEDB.
+// cleanup all work with a non-superuser role that only has CREATEDB, leaving
+// no databases owned by the role behind.
 //
-// Counter-proof: execute a superuser-only statement (such as
-// SET session_replication_role = replica) during template setup: setup fails
-// with permission denied under the CREATEDB-only role.
+// Counter-proofs, each fails:
+//   - execute a superuser-only statement (such as
+//     SET session_replication_role = replica) during template setup: setup
+//     fails with permission denied under the CREATEDB-only role;
+//   - skip p.dropFn in templatePool.cleanup: template remains and cleanup
+//     reports the leftover database owned by the role before dropping it as
+//     admin and dropping the role.
 func TestTemplateWorksWithCreatedbOnlyRole(t *testing.T) {
 	base := requireBaseURL(t)
 	admin := connectBase(t, base)
@@ -428,7 +545,33 @@ func TestTemplateWorksWithCreatedbOnlyRole(t *testing.T) {
 		t.Fatalf("create role: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = admin.Exec(context.Background(), "DROP ROLE IF EXISTS "+ident)
+		cctx := context.Background()
+		rows, err := admin.Query(cctx, `SELECT datname FROM pg_database WHERE pg_get_userbyid(datdba) = $1`, role)
+		if err != nil {
+			t.Errorf("list databases owned by %s: %v", role, err)
+		} else {
+			owned, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				t.Errorf("collect databases owned by %s: %v", role, err)
+			}
+			if len(owned) > 0 {
+				if _, err := admin.Exec(cctx, "GRANT "+ident+" TO CURRENT_USER"); err != nil {
+					t.Errorf("grant %s to current_user: %v", role, err)
+				}
+				for _, db := range owned {
+					t.Errorf("role %s still owned database %s before DROP ROLE", role, db)
+					if err := dropTemplate(cctx, admin, db); err != nil {
+						t.Errorf("drop database %s owned by %s: %v", db, role, err)
+					}
+				}
+			}
+		}
+		if _, err := admin.Exec(cctx, "DROP ROLE "+ident); err != nil {
+			t.Errorf("drop role %s: %v", role, err)
+			_, _ = admin.Exec(cctx, "GRANT "+ident+" TO CURRENT_USER")
+			_, _ = admin.Exec(cctx, "DROP OWNED BY "+ident)
+			_, _ = admin.Exec(cctx, "DROP ROLE IF EXISTS "+ident)
+		}
 	})
 
 	u, err := url.Parse(base)

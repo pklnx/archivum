@@ -296,8 +296,26 @@ func migrateTemplate(ctx context.Context, tplURL string) error {
 	return err
 }
 
+type pgExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// dropTemplate drops a template database with a plain DROP DATABASE IF EXISTS
+// first and retries WITH (FORCE) only when PostgreSQL reports SQLSTATE 55006
+// (object_in_use). Plain DROP DATABASE lets PostgreSQL stop any autovacuum
+// worker in the template itself, whereas WITH (FORCE) checks termination
+// rights on every backend in the database and fails with 42501 for a
+// CREATEDB-only role while autovacuum is running.
 func dropTemplate(ctx context.Context, conn *pgx.Conn, name string) error {
-	_, err := conn.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+	return dropTemplateOn(ctx, conn, name)
+}
+
+func dropTemplateOn(ctx context.Context, exec pgExecer, name string) error {
+	ident := pgx.Identifier{name}.Sanitize()
+	_, err := exec.Exec(ctx, "DROP DATABASE IF EXISTS "+ident)
+	if isObjectInUse(err) {
+		_, err = exec.Exec(ctx, "DROP DATABASE IF EXISTS "+ident+" WITH (FORCE)")
+	}
 	return err
 }
 
@@ -446,6 +464,11 @@ func reapOrphans(ctx context.Context, conn *pgx.Conn, baseOID int64) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func isObjectInUse(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55006"
 }
 
 func isUndefinedDatabase(err error) bool {
