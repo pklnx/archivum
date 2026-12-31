@@ -82,9 +82,20 @@ func auditRows(t *testing.T, conn *pgx.Conn) []auditRow {
 }
 
 func TestAuditPartitions(t *testing.T) {
-	st, url := storetest.NewWithURL(t)
-	conn := connect(t, url)
+	// Migrate a fresh database rather than copying the process template:
+	// this test checks the exact four UTC months [0..3] created by Migrate,
+	// which would fail if the template predated a UTC month rollover.
 	ctx := context.Background()
+	url := storetest.NewUnmigrated(t)
+	st, err := store.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	if _, err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	conn := connect(t, url)
 	want := []string{partitionName(0), partitionName(1), partitionName(2), partitionName(3)}
 	if got := partitions(t, conn); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("after migrate: %v, want %v", got, want)
