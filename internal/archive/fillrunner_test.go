@@ -545,4 +545,225 @@ func TestFillRunnerRestartDuringRun(t *testing.T) {
 			t.Errorf("health = %+v, err = %v; want streak 0 with last success", h[fill.ID], err)
 		}
 	})
+
+	t.Run("one_time_failed_old_run", func(t *testing.T) {
+		now := time.Now()
+		u := imapmemserver.NewUser("alice@example.com", "secret")
+		imaptest.CreateMailboxes(t, u, "INBOX")
+		imaptest.AppendAt(t, u, "INBOX", fillMessage("m1"), now.Add(-48*time.Hour))
+		f := newFixture(t, u)
+		acc := f.smtpAccount()
+		seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(f.sealer, id, "secret") }
+		cutoff := now.Add(-time.Hour)
+		fill := &store.Fill{
+			AccountID: acc.ID, Host: f.host, Port: f.port, TLSMode: store.TLSModeNone,
+			Username: "alice@example.com", Cutoff: &cutoff,
+		}
+		if err := f.store.CreateFill(f.ctx, fill, seal); err != nil {
+			t.Fatal(err)
+		}
+
+		var runs, after, dials atomic.Int32
+		var ran testwait.Signal
+		var r *archive.FillRunner
+		filler := f.filler()
+		filler.BeforeRun = func(int64) { runs.Add(1) }
+		filler.Dial = func(dctx context.Context, cfg imapsync.Config) (*imapsync.Conn, error) {
+			if dials.Add(1) == 1 {
+				if err := f.store.CancelFill(f.ctx, fill.ID); err != nil {
+					t.Errorf("CancelFill: %v", err)
+				} else if err := f.store.ResumeFill(f.ctx, fill.ID, seal); err != nil {
+					t.Errorf("ResumeFill: %v", err)
+				} else {
+					r.Enqueue(fill.ID, acc.ID)
+				}
+				return nil, errors.New("connection reset")
+			}
+			return imapsync.Dial(dctx, cfg)
+		}
+		r = &archive.FillRunner{
+			Filler:     filler,
+			CheckEvery: time.Hour,
+			AfterRun:   func() { after.Add(1); ran.Notify() },
+		}
+		runRunner(t, f.ctx, r.Run)
+		testwait.Until(t, &ran, "both claims to end", func() bool {
+			return after.Load() >= 2 && len(r.PendingFills()) == 0
+		})
+		got, err := f.store.GetFill(f.ctx, fill.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runs.Load() != 2 || got.Status != store.FillOK || got.Error != "" || archive.FillTotals(got).Imported != 1 {
+			t.Errorf("runs=%d status=%s error=%q totals=%+v, want 2 runs, ok and 1 imported",
+				runs.Load(), got.Status, got.Error, archive.FillTotals(got))
+		}
+		var statuses []any
+		_ = f.store.ExportAudit(f.ctx, store.AuditFilter{Since: now.Add(-time.Hour), Until: now.Add(time.Hour)},
+			func(rec store.AuditRecord) error {
+				if rec.Action == "data.fill_done" {
+					var d map[string]any
+					if err := json.Unmarshal(rec.Details, &d); err == nil {
+						statuses = append(statuses, d["status"])
+					}
+				}
+				return nil
+			})
+		if len(statuses) != 1 || statuses[0] != store.FillOK {
+			t.Errorf("data.fill_done statuses = %v, want [%s]", statuses, store.FillOK)
+		}
+	})
+}
+
+// TestFillRunnerBatchInFlight (#315): when a fill is cancelled and switched
+// on (or resumed) after its headers were listed and before the batch
+// commits, the superseded batch rolls back so the new run imports mail past
+// the old cut-off; when the fill is only cancelled, the batch in flight
+// still commits and the fill ends cancelled.
+func TestFillRunnerBatchInFlight(t *testing.T) {
+	sched := archive.Schedule{Sync: 6 * time.Hour, SyncMin: 5 * time.Minute}
+	for _, tc := range []struct {
+		name      string
+		recurring bool
+	}{
+		{"switched_on", false},
+		{"resumed", true},
+		{"switched_on_then_stopped", false},
+		{"cancel_only", false},
+		{"cancel_only_recurring", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			c := &clock{now: now}
+			u := imapmemserver.NewUser("alice@example.com", "secret")
+			imaptest.CreateMailboxes(t, u, "INBOX")
+			imaptest.AppendAt(t, u, "INBOX", fillMessage("m1"), now.Add(-48*time.Hour))
+			if tc.name == "cancel_only" || tc.name == "cancel_only_recurring" {
+				// BatchSize is 2: m1 and m2 are in the first batch, m3 in the second.
+				imaptest.AppendAt(t, u, "INBOX", fillMessage("m2"), now.Add(-36*time.Hour))
+				imaptest.AppendAt(t, u, "INBOX", fillMessage("m3"), now.Add(-3*time.Hour))
+			} else {
+				imaptest.AppendAt(t, u, "INBOX", fillMessage("m2"), now.Add(-3*time.Hour))
+			}
+			f := newFixture(t, u)
+			acc := f.smtpAccount()
+			seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(f.sealer, id, "secret") }
+			cutoff := now.Add(-24 * time.Hour)
+			fill := &store.Fill{
+				AccountID: acc.ID, Host: f.host, Port: f.port, TLSMode: store.TLSModeNone,
+				Username: "alice@example.com", KeepRunning: tc.recurring,
+			}
+			if !tc.recurring {
+				fill.Cutoff = &cutoff
+			}
+			if err := f.store.CreateFill(f.ctx, fill, seal); err != nil {
+				t.Fatal(err)
+			}
+
+			var runs, after atomic.Int32
+			var ran testwait.Signal
+			var once sync.Once
+			var r *archive.FillRunner
+			filler := f.recurringFiller(c)
+			filler.BeforeRun = func(int64) { runs.Add(1) }
+			archive.SetAfterList(filler, func(int, int) {
+				once.Do(func() {
+					if err := f.store.CancelFill(f.ctx, fill.ID); err != nil {
+						t.Errorf("CancelFill: %v", err)
+						return
+					}
+					switch tc.name {
+					case "switched_on":
+						if err := f.store.SetFillRecurring(f.ctx, fill.ID, nil, nil, seal); err != nil {
+							t.Errorf("SetFillRecurring: %v", err)
+							return
+						}
+						r.Enqueue(fill.ID, acc.ID)
+					case "resumed":
+						if err := f.store.ResumeFill(f.ctx, fill.ID, seal); err != nil {
+							t.Errorf("ResumeFill: %v", err)
+							return
+						}
+						r.Enqueue(fill.ID, acc.ID)
+					case "switched_on_then_stopped":
+						if err := f.store.SetFillRecurring(f.ctx, fill.ID, nil, nil, seal); err != nil {
+							t.Errorf("SetFillRecurring: %v", err)
+							return
+						}
+						if err := f.store.CancelFill(f.ctx, fill.ID); err != nil {
+							t.Errorf("second CancelFill: %v", err)
+							return
+						}
+					}
+				})
+			})
+			r = &archive.FillRunner{
+				Filler:     filler,
+				Now:        c.Now,
+				CheckEvery: time.Hour,
+				Schedule:   sched,
+				AfterRun:   func() { after.Add(1); ran.Notify() },
+			}
+			runRunner(t, f.ctx, r.Run)
+
+			switch tc.name {
+			case "switched_on", "resumed":
+				testwait.Until(t, &ran, "both claims to end", func() bool {
+					return after.Load() >= 2 && len(r.PendingFills()) == 0
+				})
+				got, err := f.store.GetFill(f.ctx, fill.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := folderOf(got, "INBOX")
+				want := store.FillCounts{Scanned: 2, Imported: 2, New: 2}
+				if runs.Load() != 2 || got.Status != store.FillOK || !got.KeepRunning || !in.Done || in.Counts != want {
+					t.Errorf("runs=%d status=%s keep=%v INBOX=%+v, want 2 runs, ok, keepRunning and %+v",
+						runs.Load(), got.Status, got.KeepRunning, in, want)
+				}
+			case "switched_on_then_stopped":
+				testwait.Until(t, &ran, "the superseded run to end", func() bool {
+					return after.Load() >= 1 && len(r.PendingFills()) == 0
+				})
+				got, err := f.store.GetFill(f.ctx, fill.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if in := folderOf(got, "INBOX"); got.Status != store.FillCancelled || in.LastUID != 0 || in.Done {
+					t.Fatalf("after stop: status=%s INBOX=%+v, want cancelled with LastUID 0", got.Status, in)
+				}
+				if err := f.store.ResumeFill(f.ctx, fill.ID, seal); err != nil {
+					t.Fatal(err)
+				}
+				r.Enqueue(fill.ID, acc.ID)
+				testwait.Until(t, &ran, "the resumed run to end", func() bool {
+					return after.Load() >= 2 && len(r.PendingFills()) == 0
+				})
+				got, err = f.store.GetFill(f.ctx, fill.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := folderOf(got, "INBOX")
+				want := store.FillCounts{Scanned: 2, Imported: 2, New: 2}
+				if runs.Load() != 2 || got.Status != store.FillOK || !in.Done || in.Counts != want {
+					t.Errorf("after resume: runs=%d status=%s INBOX=%+v, want 2 runs, ok and %+v",
+						runs.Load(), got.Status, in, want)
+				}
+			case "cancel_only", "cancel_only_recurring":
+				testwait.Until(t, &ran, "the cancelled run to end", func() bool {
+					return after.Load() >= 1 && len(r.PendingFills()) == 0
+				})
+				got, err := f.store.GetFill(f.ctx, fill.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := folderOf(got, "INBOX")
+				want := store.FillCounts{Scanned: 2, Imported: 2, New: 2}
+				if runs.Load() != 1 || got.Status != store.FillCancelled || in.Done || in.LastUID != 2 || in.Counts != want {
+					t.Errorf("runs=%d status=%s INBOX=%+v, want 1 run, cancelled, LastUID 2, not done and %+v",
+						runs.Load(), got.Status, in, want)
+				}
+			}
+		})
+	}
 }

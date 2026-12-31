@@ -1,8 +1,10 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/pklnx/archivum/internal/store"
 	"github.com/pklnx/archivum/internal/store/storetest"
+	"github.com/pklnx/archivum/internal/testwait"
 )
 
 func newRecurringFill(a *store.Account, username string) *store.Fill {
@@ -622,5 +625,236 @@ func TestRecurringFillMigration(t *testing.T) {
 	got, err := st.GetFill(ctx, f.ID)
 	if err != nil || got.KeepRunning || got.Recurring() || got.Status != store.FillOK {
 		t.Errorf("after up %+v, %v", got, err)
+	}
+}
+
+// TestFillRunGuards (#315): once a fill's run was stopped or replaced,
+// stale run tokens cannot overwrite folder state, unconfirmed folders or
+// the new run's status and health, whereas a plain cancel still commits
+// the batch that was in flight.
+func TestFillRunGuards(t *testing.T) {
+	for _, tc := range []string{
+		"one_time_resumed",
+		"switched_on",
+		"recurring_resumed",
+		"next_scheduled_run",
+		"switched_on_then_stopped",
+		"stopped",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			st := storetest.New(t)
+			ctx := context.Background()
+			a := createSMTPAccount(t, st, nil, "journal", "archive@example.com")
+			n := 0
+			var lastPassword []byte
+			nextSeal := func(int64) ([]byte, error) {
+				n++
+				lastPassword = fmt.Appendf(nil, "sealed-%d", n)
+				return bytes.Clone(lastPassword), nil
+			}
+			f := newFill(a, "alice@example.com")
+			if tc == "recurring_resumed" || tc == "next_scheduled_run" {
+				f = newRecurringFill(a, "alice@example.com")
+			}
+			if err := st.CreateFill(ctx, f, nextSeal); err != nil {
+				t.Fatal(err)
+			}
+			f, err := st.GetFill(ctx, f.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := f.RunToken()
+			if err := st.CheckFillRun(ctx, run); err != nil {
+				t.Fatalf("active CheckFillRun: %v", err)
+			}
+			ff, err := st.FillFolder(ctx, f, "INBOX")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wantStatus := store.FillRunning
+			switch tc {
+			case "one_time_resumed", "recurring_resumed":
+				if err := st.CancelFill(ctx, f.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.ResumeFill(ctx, f.ID, nextSeal); err != nil {
+					t.Fatal(err)
+				}
+			case "switched_on":
+				if err := st.CancelFill(ctx, f.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetFillRecurring(ctx, f.ID, nil, nil, nextSeal); err != nil {
+					t.Fatal(err)
+				}
+			case "next_scheduled_run":
+				if err := st.FinishFill(ctx, f.ID, store.FillOK, ""); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.StartFillRun(ctx, f.ID, f.RunStartedAt.Add(6*time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			case "switched_on_then_stopped":
+				wantStatus = store.FillCancelled
+				lastPassword = nil
+				if err := st.CancelFill(ctx, f.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetFillRecurring(ctx, f.ID, nil, nil, nextSeal); err != nil {
+					t.Fatal(err)
+				}
+				lastPassword = nil
+				if err := st.CancelFill(ctx, f.ID); err != nil {
+					t.Fatal(err)
+				}
+			case "stopped":
+				wantStatus = store.FillCancelled
+				lastPassword = nil
+				if err := st.CancelFill(ctx, f.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			batch := *ff
+			batch.SourceUIDValidity, batch.LastUID, batch.Done = 7, 41, true
+			batch.Counts = store.FillCounts{Scanned: 1, Imported: 1}
+			_, err = st.SaveFillBatchForRun(ctx, run, &batch, []store.MessageMeta{receivedMeta(1)}, []store.Location{{InternalDate: time.Now()}})
+			got, gerr := st.GetFill(ctx, f.ID)
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			if tc == "stopped" {
+				if err != nil || got.Folders[0].LastUID != 41 || !got.Folders[0].Done || got.Folders[0].Counts.Imported != 1 {
+					t.Errorf("batch of a stopped fill: err=%v folder=%+v", err, got.Folders[0])
+				}
+				errFolder := got.Folders[0]
+				errFolder.Error = "old"
+				if err := st.UpdateFillFolderForRun(ctx, run, &errFolder); !errors.Is(err, store.ErrFillNotRunning) {
+					t.Errorf("UpdateFillFolderForRun after stop: %v, want ErrFillNotRunning", err)
+				}
+				if err := st.SetFillUnconfirmedForRun(ctx, run, []string{"Junk"}); !errors.Is(err, store.ErrFillNotRunning) {
+					t.Errorf("SetFillUnconfirmedForRun after stop: %v, want ErrFillNotRunning", err)
+				}
+				if err := st.CheckFillRun(ctx, run); !errors.Is(err, store.ErrFillNotRunning) {
+					t.Errorf("CheckFillRun after stop: %v, want ErrFillNotRunning", err)
+				}
+				if err := st.FinishFillRun(ctx, run, store.FillFailed, "old", true); !errors.Is(err, store.ErrFillNotRunning) {
+					t.Errorf("FinishFillRun after stop: %v, want ErrFillNotRunning", err)
+				}
+				got, err = st.GetFill(ctx, f.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Status != store.FillCancelled || got.Folders[0].Error != "" || len(got.Unconfirmed) != 0 {
+					t.Errorf("stopped fill changed: %+v", got)
+				}
+				return
+			}
+
+			if !errors.Is(err, store.ErrFillSuperseded) || got.Folders[0].LastUID != 0 || got.Folders[0].Done ||
+				got.Folders[0].Counts != (store.FillCounts{}) {
+				t.Errorf("SaveFillBatchForRun of superseded run: err=%v folder=%+v", err, got.Folders[0])
+			}
+			errFolder := *ff
+			errFolder.Error = "old"
+			if err := st.UpdateFillFolderForRun(ctx, run, &errFolder); !errors.Is(err, store.ErrFillSuperseded) {
+				t.Errorf("UpdateFillFolderForRun of superseded run: %v, want ErrFillSuperseded", err)
+			}
+			if err := st.SetFillUnconfirmedForRun(ctx, run, []string{"Junk"}); !errors.Is(err, store.ErrFillSuperseded) {
+				t.Errorf("SetFillUnconfirmedForRun of superseded run: %v, want ErrFillSuperseded", err)
+			}
+			if err := st.CheckFillRun(ctx, run); !errors.Is(err, store.ErrFillSuperseded) {
+				t.Errorf("CheckFillRun of superseded run: %v, want ErrFillSuperseded", err)
+			}
+			if err := st.FinishFillRun(ctx, run, store.FillFailed, "old", true); !errors.Is(err, store.ErrFillSuperseded) {
+				t.Errorf("FinishFillRun of superseded run: %v, want ErrFillSuperseded", err)
+			}
+			got, err = st.GetFill(ctx, f.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != wantStatus || got.Error != "" || !bytes.Equal(got.PasswordEnc, lastPassword) ||
+				got.Folders[0].Error != "" || len(got.Unconfirmed) != 0 {
+				t.Errorf("superseded run changed fill: status=%s (want %s) err=%q pw=%q (want %q) folder=%+v unconfirmed=%v",
+					got.Status, wantStatus, got.Error, got.PasswordEnc, lastPassword, got.Folders[0], got.Unconfirmed)
+			}
+			if health, err := st.FillHealth(ctx, nil); err != nil {
+				t.Fatal(err)
+			} else if h := health[f.ID]; h != nil && h.FailureStreak != 0 {
+				t.Errorf("health failure streak = %d, want 0", h.FailureStreak)
+			}
+		})
+	}
+}
+
+// TestFillRunBatchLocksRow (#315): SaveFillBatchForRun locks the
+// smtp_fills row FOR UPDATE, so it waits for an uncommitted resume or
+// switch-on instead of reading the pre-commit cancelled snapshot and
+// overwriting the new run's folder state.
+func TestFillRunBatchLocksRow(t *testing.T) {
+	st, url := storetest.NewWithURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
+	defer cancel()
+	a := createSMTPAccount(t, st, nil, "journal", "archive@example.com")
+	f := newFill(a, "alice@example.com")
+	if err := st.CreateFill(ctx, f, seal); err != nil {
+		t.Fatal(err)
+	}
+	f, err := st.GetFill(ctx, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := f.RunToken()
+	ff, err := st.FillFolder(ctx, f, "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CancelFill(ctx, f.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, observer := connect(t, url), connect(t, url)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx,
+		`UPDATE smtp_fills SET status = 'running', error = NULL, finished_at = NULL, password_enc = $2 WHERE id = $1`,
+		f.ID, []byte("resumed-sealed"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE smtp_fill_folders SET last_uid = 0, done = FALSE WHERE fill_id = $1`, f.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	batch := *ff
+	batch.SourceUIDValidity, batch.LastUID, batch.Done = 7, 41, true
+	batch.Counts = store.FillCounts{Scanned: 1, Imported: 1}
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.SaveFillBatchForRun(ctx, run, &batch, []store.MessageMeta{receivedMeta(1)}, []store.Location{{InternalDate: time.Now()}})
+		done <- err
+	}()
+	waitForLockWait(t, observer, done)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for SaveFillBatchForRun after commit")
+	}
+	if !errors.Is(err, store.ErrFillSuperseded) {
+		t.Fatalf("SaveFillBatchForRun = %v, want ErrFillSuperseded", err)
+	}
+	got, err := st.GetFill(ctx, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Folders[0].LastUID != 0 || got.Folders[0].Done || got.Folders[0].Counts != (store.FillCounts{}) {
+		t.Errorf("folder overwritten after concurrent resume: %+v", got.Folders[0])
 	}
 }
