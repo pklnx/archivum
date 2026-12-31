@@ -5,7 +5,7 @@
 import { useRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { FilterPanel } from "./FilterPanel";
+import { FilterPanel, popoverHeightCap } from "./FilterPanel";
 import type { FocusRequest } from "./SearchFilters";
 import { filterTextFor } from "./filterText";
 import { applySettings, messagesFor } from "./i18n";
@@ -696,5 +696,222 @@ describe("FilterPanel in German", () => {
     expect(calendar.textContent).toContain("Oktober");
     const html = document.body.innerHTML;
     for (const s of ["Any time", "Last 7 days", "Custom", "Since", "Until", "Format: mm", "Next month", "Previous month", "calendar-container"]) expect(html, s).not.toContain(s);
+  });
+});
+
+describe("popoverHeightCap (#309)", () => {
+  it("returns null when the form fits, including at the exact viewport edge and flipped de-DE 1280×500", () => {
+    expect(popoverHeightCap(106, 385, 800)).toBeNull();
+    expect(popoverHeightCap(154, 494, 780)).toBeNull();
+    // Exact boundary: top + naturalHeight === viewportHeight.
+    expect(popoverHeightCap(100, 400, 500)).toBeNull();
+    // Flipped to right-start in de-DE 1280×500: 56 + 414 <= 500.
+    expect(popoverHeightCap(56, 414, 500)).toBeNull();
+  });
+
+  it("caps overflowing forms with an 8 px bottom gap", () => {
+    // 320×568 and 320×500 with toolbar top at 154 px and natural height 578 px.
+    expect(popoverHeightCap(154, 578, 568)).toBe(406);
+    expect(popoverHeightCap(154, 578, 500)).toBe(338);
+    expect(popoverHeightCap(154.6, 578, 500)).toBe(337);
+  });
+
+  it("returns null for non-positive viewport or natural height (jsdom) and clamps at 0 for very short viewports", () => {
+    expect(popoverHeightCap(154, 578, 0)).toBeNull();
+    expect(popoverHeightCap(154, 0, 500)).toBeNull();
+    expect(popoverHeightCap(154, 578, -10)).toBeNull();
+    expect(popoverHeightCap(154, 578, 150)).toBe(0);
+    expect(popoverHeightCap(154, 578, 160)).toBe(0);
+  });
+});
+
+describe("FilterPanel height cap and scroll inside a popover (#309)", () => {
+  let nextId: number;
+  let frames: Map<number, FrameRequestCallback>;
+
+  const flushOneFrame = () => {
+    const batch = [...frames.entries()];
+    frames.clear();
+    for (const [, cb] of batch) cb(0);
+  };
+
+  function renderInPopover(options: { top: number; naturalHeight: number; viewportHeight: number; focus?: FocusRequest }) {
+    const state = { top: options.top, naturalHeight: options.naturalHeight, viewportHeight: options.viewportHeight };
+    Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, get: () => state.viewportHeight });
+    onTestFinished(() => void delete (document.documentElement as { clientHeight?: number }).clientHeight);
+
+    const view = render(
+      <div className="filter-popover__content">
+        <Form start="" seen={{ queries: [], groups: [] }} focus={options.focus} />
+      </div>,
+    );
+    const popover = view.container.querySelector<HTMLElement>(".filter-popover__content")!;
+    const form = view.container.querySelector<HTMLElement>(".search-filters")!;
+    let scrollTop = 0;
+    Object.defineProperty(form, "scrollHeight", { configurable: true, get: () => state.naturalHeight });
+    Object.defineProperty(form, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        // Uncapped forms have no vertical scroll range in a real browser.
+        const max = form.classList.contains("search-filters--scroll") ? Math.max(0, state.naturalHeight - Math.max(0, Math.floor(state.viewportHeight - state.top - 8))) : 0;
+        scrollTop = Math.max(0, Math.min(max, v));
+      },
+    });
+    form.getBoundingClientRect = () => {
+      const cap = form.classList.contains("search-filters--scroll") ? parseFloat(form.style.getPropertyValue("--filter-max-block-size")) : state.naturalHeight;
+      const height = Number.isFinite(cap) ? Math.min(state.naturalHeight, cap) : state.naturalHeight;
+      return { top: state.top, bottom: state.top + height, left: 8, right: 312, width: 304, height, x: 8, y: state.top } as DOMRect;
+    };
+    return { view, popover, form, state, setScrollTopRaw: (v: number) => void (scrollTop = v) };
+  }
+
+  beforeEach(() => {
+    nextId = 1;
+    frames = new Map();
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("waits two animation frames before applying .search-filters--scroll and --filter-max-block-size", () => {
+    const { form } = renderInPopover({ top: 154, naturalHeight: 578, viewportHeight: 500 });
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("");
+    // First frame: still uncapped so Floating UI measures the natural height.
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("");
+    // Second frame: cap applied.
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(true);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("338px");
+  });
+
+  it("on window resize removes cap while settling, preserves scrollTop across back-to-back resizes, and clears when it fits", () => {
+    const { form, state } = renderInPopover({ top: 154, naturalHeight: 578, viewportHeight: 500 });
+    flushOneFrame();
+    flushOneFrame();
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("338px");
+
+    form.scrollTop = 120;
+    expect(form.scrollTop).toBe(120);
+
+    // First resize: enters settling, saves scrollTop (120), removes class and property (browser resets scrollTop to 0).
+    state.viewportHeight = 568;
+    window.dispatchEvent(new Event("resize"));
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("");
+    form.scrollTop = 0;
+
+    // Back-to-back resize during settle must not overwrite saved scrollTop with 0.
+    flushOneFrame();
+    state.viewportHeight = 520;
+    window.dispatchEvent(new Event("resize"));
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+
+    // After two frames from the second resize: cap updated and scrollTop restored.
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(true);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("358px");
+    expect(form.scrollTop).toBe(120);
+
+    // Resized tall enough to fit (e.g. flipped to top 56 with height 414 in 500 px viewport): class and property cleared.
+    state.top = 56;
+    state.naturalHeight = 414;
+    state.viewportHeight = 500;
+    window.dispatchEvent(new Event("resize"));
+    flushOneFrame();
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("");
+  });
+
+  it("defers popover style mutation updates to an animation frame and skips them while settling", async () => {
+    const { popover, form, state } = renderInPopover({ top: 154, naturalHeight: 578, viewportHeight: 500 });
+    // Style mutation during initial settle is skipped (does not cap early).
+    popover.style.transform = "translate(8px, 154px)";
+    await Promise.resolve();
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("");
+
+    // Settle completes.
+    flushOneFrame();
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("338px");
+
+    // Style mutation after settle: must not write synchronously in the MutationObserver callback.
+    state.top = 180;
+    popover.style.transform = "translate(8px, 180px)";
+    await Promise.resolve();
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("338px");
+
+    // Applied on the animation frame.
+    flushOneFrame();
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("312px");
+  });
+
+  it("reveals a focused off-screen field after the two-frame settle without scrolling the window", () => {
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const { form } = renderInPopover({ top: 154, naturalHeight: 578, viewportHeight: 500, focus: { field: "before", n: 1 } });
+    const untilInput = until();
+    const item = untilInput.closest(".cds--form-item") ?? untilInput;
+    // Focused at mount, but not scrolled until the cap is applied after two frames.
+    expect(document.activeElement).toBe(untilInput);
+    item.getBoundingClientRect = () => ({ top: 492 - form.scrollTop, bottom: 648 - form.scrollTop, left: 24, right: 296, width: 272, height: 156, x: 24, y: 492 - form.scrollTop }) as DOMRect;
+
+    flushOneFrame();
+    expect(form.scrollTop).toBe(0);
+    flushOneFrame();
+    // form box is 154..492; item bottom 648 > 492 => scrollTop += 648 - 492 + 8 = 164.
+    expect(form.scrollTop).toBe(164);
+    expect(item.getBoundingClientRect().bottom).toBeLessThanOrEqual(form.getBoundingClientRect().bottom);
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    // If a focused field lies above the scrolled viewport after a resize, revealFocused scrolls back up.
+    const fromInput = screen.getByRole("textbox", { name: "From" });
+    const fromItem = fromInput.closest(".cds--form-item") ?? fromInput;
+    fromItem.getBoundingClientRect = () => ({ top: 170 - form.scrollTop, bottom: 230 - form.scrollTop, left: 24, right: 296, width: 272, height: 60, x: 24, y: 170 - form.scrollTop }) as DOMRect;
+    fromInput.focus({ preventScroll: true });
+    window.dispatchEvent(new Event("resize"));
+    flushOneFrame();
+    flushOneFrame();
+    // Kept scrollTop was 164 -> fromItem.top = 6 < form.top (154) -> scrollTop -= 154 - 6 + 8 = 156 -> 8.
+    expect(form.scrollTop).toBe(8);
+    expect(fromItem.getBoundingClientRect().top).toBeGreaterThanOrEqual(form.getBoundingClientRect().top);
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("cancels pending frames and disconnects observers and resize listener on unmount", async () => {
+    const cancelSpy = vi.fn((id: number) => {
+      frames.delete(id);
+    });
+    vi.stubGlobal("cancelAnimationFrame", cancelSpy);
+    const { view, popover, form } = renderInPopover({ top: 154, naturalHeight: 578, viewportHeight: 500 });
+    popover.style.transform = "translate(8px, 154px)";
+    await Promise.resolve();
+    expect(frames.size).toBeGreaterThan(0);
+
+    view.unmount();
+    expect(frames.size).toBe(0);
+    expect(cancelSpy).toHaveBeenCalled();
+
+    // Further resize or popover style mutations do not schedule new work or mutate form.
+    window.dispatchEvent(new Event("resize"));
+    popover.style.transform = "translate(8px, 200px)";
+    await Promise.resolve();
+    expect(frames.size).toBe(0);
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
   });
 });

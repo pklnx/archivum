@@ -175,7 +175,7 @@ export interface ClearCalendar {
   _positionCalendar?: () => void;
 }
 
-/** The nearest ancestor that scrolls vertically, or null (a popover has none). */
+/** The nearest ancestor that scrolls vertically, or null (an uncapped popover has none). */
 function scrollerOf(el: HTMLElement): HTMLElement | null {
   for (let p = el.parentElement; p; p = p.parentElement) {
     const y = getComputedStyle(p).overflowY;
@@ -217,9 +217,11 @@ export type StopClear = (options?: { reopen?: boolean }) => void;
  * The cleanup removes --app-keyboard-inset, except for a reopen: removed
  * there, the page would lose its room to scroll for a frame, and the
  * browser would clamp and restore the scroll.
- * Runs on every visual viewport resize or scroll and every window scroll
+ * Runs on every visual viewport resize or scroll, every window scroll
  * (pklnx/archivum#227: the browser's pan may come before or after the
- * keyboard's resize), once after the first placement, and whenever
+ * keyboard's resize), every scroll of the field's scroll container
+ * (pklnx/archivum#309: repositioning the calendar without overriding the
+ * user's scroll position), once after the first placement, and whenever
  * flatpickr puts the calendar back under the field (its debounced window
  * resize). A run starts from flatpickr's own placement and writes only what
  * it needs, so a second run changes nothing and neither the style writes
@@ -267,9 +269,17 @@ export function keepCalendarClear(fp: ClearCalendar, field: HTMLElement | null, 
     if (side.current) toSide(side.current);
   };
 
-  const run = () => {
+  let watched: HTMLElement | null = null;
+  const onScroll = () => place_(false);
+  const run = () => place_(true);
+  const place_ = (allowScroll: boolean) => {
     if (!fp.isOpen) return;
     const scroller = scrollerOf(field);
+    if (scroller !== watched) {
+      watched?.removeEventListener("scroll", onScroll);
+      watched = scroller;
+      watched?.addEventListener("scroll", onScroll, { passive: true });
+    }
     // Room to scroll above a keyboard that overlays instead of resizing,
     // laid out before anything is measured.
     const keyboard = keyboardHeight(root.clientHeight, vv);
@@ -300,7 +310,7 @@ export function keepCalendarClear(fp: ClearCalendar, field: HTMLElement | null, 
     const typing = active instanceof HTMLElement && active !== field && field.closest(".cds--date-picker")?.contains(active) ? active.getBoundingClientRect() : f;
     const { scroll } = clearance(c, { top: f.top, bottom: typing.bottom }, view, scrollerTop, headerBottom, gap, !!scroller && keyboard > 0);
     let moved = 0;
-    if (scroll !== 0 && scroller) {
+    if (allowScroll && scroll !== 0 && scroller) {
       const before = scroller.scrollTop;
       // Whole pixels, as WebKit keeps the scroll: up rounded up, so the field
       // clears the gap, but never past the room under the header; back down
@@ -344,6 +354,8 @@ export function keepCalendarClear(fp: ClearCalendar, field: HTMLElement | null, 
     vv.removeEventListener("scroll", run);
     window.removeEventListener("scroll", run);
     observer.disconnect();
+    watched?.removeEventListener("scroll", onScroll);
+    watched = null;
     if (!stop?.reopen) root.style.removeProperty("--app-keyboard-inset");
   };
 }
