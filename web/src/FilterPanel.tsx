@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type MutableRefObject, type RefObject } from "react";
 import { Checkbox, Layer, RadioButton, RadioButtonGroup } from "@carbon/react";
 import { TextInput } from "./fields";
 import { DateRange, type PickerHandle } from "./DateRange";
@@ -12,16 +12,33 @@ import type { FilterField, FocusRequest } from "./SearchFilters";
 
 /**
  * Maximum block size in px for an overflowing filter form inside its popover,
- * or null when the form fits inside the layout viewport as placed (pklnx/archivum#309).
+ * or null when the form fits inside [minTop, viewportHeight] as placed
+ * (pklnx/archivum#309, pklnx/archivum#323).
+ *
+ * Measuring from start = max(minTop, top, anchorTop) keeps centered side
+ * placements (left/right) from pushing above minTop or oscillating between
+ * capped and uncapped when a banner lowers the filter button.
  */
-export function popoverHeightCap(top: number, naturalHeight: number, viewportHeight: number, gap = 8): number | null {
-  if (viewportHeight <= 0 || naturalHeight <= 0 || top + naturalHeight <= viewportHeight) return null;
-  return Math.max(0, Math.floor(viewportHeight - top - gap));
+export function popoverHeightCap(
+  top: number,
+  naturalHeight: number,
+  viewportHeight: number,
+  gap = 8,
+  minTop = 0,
+  anchorTop = top,
+  capped = false,
+): number | null {
+  if (viewportHeight <= 0 || naturalHeight <= 0) return null;
+  const start = Math.max(minTop, top, anchorTop);
+  if (capped ? start + naturalHeight <= viewportHeight : top >= minTop && top + naturalHeight <= viewportHeight) return null;
+  return Math.max(0, Math.floor(viewportHeight - start - gap));
 }
 
 interface Props {
   /** The base of the field ids. */
   id: string;
+  /** The button that opens the popover; its top bounds side placements (#323). */
+  anchor?: RefObject<HTMLElement | null>;
   query: string;
   setQuery: (q: string) => void;
   group: boolean;
@@ -50,7 +67,7 @@ interface Props {
  * A focus request moves focus to one field once the form is there, or
  * right away when it already is; onFocused then acknowledges it.
  */
-export function FilterPanel({ id, query, setQuery, group, setGroup, focus, onFocused, calendarOpen }: Props) {
+export function FilterPanel({ id, anchor, query, setQuery, group, setGroup, focus, onFocused, calendarOpen }: Props) {
   const ft = filterText();
   const p = parseQuery(query);
   const set = (key: TokenKey, value: string) => setQuery(setToken(query, key, value));
@@ -71,8 +88,8 @@ export function FilterPanel({ id, query, setQuery, group, setGroup, focus, onFoc
   }, [calendarOpen]);
 
   const formRef = useRef<HTMLDivElement | null>(null);
-  // Cap and scroll .search-filters when it overflows the layout viewport height
-  // below its placed top (pklnx/archivum#309). Wait two animation frames uncapped
+  // Cap and scroll .search-filters when it overflows [minTop, viewportHeight]
+  // (pklnx/archivum#309, pklnx/archivum#323). Wait two animation frames uncapped
   // on mount and resize so Floating UI measures the natural height and can flip
   // placement (e.g. de-DE 1280x500 to right-start) before any cap is applied.
   useEffect(() => {
@@ -80,7 +97,18 @@ export function FilterPanel({ id, query, setQuery, group, setGroup, focus, onFoc
     const popover = form?.closest<HTMLElement>(".filter-popover__content");
     if (!form || !popover) return;
     const applyCap = () => {
-      const cap = popoverHeightCap(form.getBoundingClientRect().top, form.scrollHeight, document.documentElement.clientHeight);
+      const minTop = document.querySelector(".cds--header")?.getBoundingClientRect().bottom ?? 0;
+      const anchorTop = anchor?.current?.getBoundingClientRect().top;
+      const capped = form.classList.contains("search-filters--scroll");
+      const cap = popoverHeightCap(
+        form.getBoundingClientRect().top,
+        form.scrollHeight,
+        document.documentElement.clientHeight,
+        8,
+        minTop,
+        anchorTop,
+        capped,
+      );
       form.classList.toggle("search-filters--scroll", cap !== null);
       if (cap === null) form.style.removeProperty("--filter-max-block-size");
       else form.style.setProperty("--filter-max-block-size", `${cap}px`);
@@ -131,7 +159,7 @@ export function FilterPanel({ id, query, setQuery, group, setGroup, focus, onFoc
       mo.disconnect();
       window.removeEventListener("resize", settle);
     };
-  }, []);
+  }, [anchor]);
 
   const request = focus?.n ?? 0;
   const field = focus?.field;

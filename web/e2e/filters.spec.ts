@@ -4,6 +4,7 @@
 // here. The fixture's guards fail a test on any console error or CSP
 // violation, which covers flatpickr's positioning under style-src 'self'.
 import { devices, type Locator, type Page } from "@playwright/test";
+import type { AccountsResponse } from "../src/api";
 import { isChunkOf } from "../scripts/lazyChunks.mjs";
 import { animationsDone, expect, test } from "./fixtures";
 import { focusOnBody, useClickModel } from "./clickModel";
@@ -1303,5 +1304,209 @@ test.describe("non-overflowing de-DE 1280×500 flipped placement (#309)", () => 
       return !capped && (box?.y ?? 999) < 80;
     }).toBe(true);
     await expectUncapped(page, form);
+  });
+});
+
+// Short non-narrow windows (#323): Floating UI stays below the fixed header
+// via autoAlignBoundary and the popover caps from max(minTop, top, anchorTop)
+// so From/Von is reachable and every control scrolls into view.
+const shortWideSizes = [
+  { name: "667×375", width: 667, height: 375 },
+  { name: "740×360", width: 740, height: 360 },
+  { name: "1280×300", width: 1280, height: 300 },
+] as const;
+
+for (const lang of shortFilterText) {
+  for (const size of shortWideSizes) {
+    test.describe(`short non-narrow window ${size.name}, ${lang.locale} (#323)`, () => {
+      test.use({ viewport: { width: size.width, height: size.height }, locale: lang.locale });
+
+      test("form stays below the header, every control scrolls into view and works, and the calendar opens cleanly", async ({ page }) => {
+        await page.goto("/");
+        await expect(page.getByRole("list", { name: lang.messages }).getByRole("button").first()).toBeVisible();
+        const button = page.getByRole("button", { name: lang.button, exact: true });
+        await button.click();
+        const form = page.getByRole("group", { name: lang.button, exact: true });
+        await expect(form).toBeVisible();
+        await expect(form).toHaveClass(/search-filters--scroll/);
+        await syncFrames(page, 2);
+
+        const initial = await form.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          const popover = el.closest<HTMLElement>(".filter-popover__content")!;
+          const p = popover.getBoundingClientRect();
+          const header = document.querySelector<HTMLElement>(".app-shell > .cds--header")!.getBoundingClientRect();
+          const caret = popover.querySelector<HTMLElement>(".cds--popover-caret");
+          const cr = caret?.getBoundingClientRect();
+          const caretStyle = caret ? getComputedStyle(caret) : null;
+          return {
+            headerBottom: header.bottom,
+            formTop: r.top,
+            formBottom: r.bottom,
+            popoverTop: p.top,
+            popoverBottom: p.bottom,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            windowScrollY: window.scrollY,
+            docScrollHeight: document.documentElement.scrollHeight,
+            docClientHeight: document.documentElement.clientHeight,
+            caretVisible: !!caret && caretStyle?.display !== "none" && caretStyle?.visibility !== "hidden" && (cr?.width ?? 0) > 0 && (cr?.height ?? 0) > 0,
+          };
+        });
+        expect(initial.formTop, `form below header: ${JSON.stringify(initial)}`).toBeGreaterThanOrEqual(initial.headerBottom - 0.5);
+        expect(initial.formBottom, `form inside viewport: ${JSON.stringify(initial)}`).toBeLessThanOrEqual(size.height);
+        expect(initial.popoverTop, `popover below header: ${JSON.stringify(initial)}`).toBeGreaterThanOrEqual(initial.headerBottom - 0.5);
+        expect(initial.popoverBottom, `popover inside viewport: ${JSON.stringify(initial)}`).toBeLessThanOrEqual(size.height);
+        expect(initial.windowScrollY, "window does not scroll").toBe(0);
+        expect(initial.docScrollHeight, "document does not overflow vertically").toBe(initial.docClientHeight);
+        expect(initial.scrollHeight, "form scrolls vertically").toBeGreaterThan(initial.clientHeight);
+        expect(initial.scrollWidth, "form does not overflow horizontally").toBeLessThanOrEqual(initial.clientWidth);
+        expect(initial.caretVisible, "popover caret remains visible").toBe(true);
+        expect(await sideScrolls(page), "page does not scroll sideways").toBe(false);
+
+        const from = form.getByRole("textbox", { name: lang.from });
+        const fromHit = await from.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + 8, r.top + r.height / 2);
+          return { hit: hit === el, top: r.top, bottom: r.bottom };
+        });
+        expect(fromHit.hit, `From/Von is hit-testable at rest: ${JSON.stringify(fromHit)}`).toBe(true);
+        await from.fill("sam");
+        await expect(page).toHaveURL(/from%3Asam/);
+
+        const revealAndCheck = async (target: Locator, name: string, expectScrolled = false) => {
+          await target.evaluate((el) => el.scrollIntoView({ block: "nearest" }));
+          const box = await target.evaluate((el) => {
+            const f = document.querySelector<HTMLElement>(".search-filters")!;
+            const fr = f.getBoundingClientRect();
+            const r = el.getBoundingClientRect();
+            return {
+              top: r.top,
+              bottom: r.bottom,
+              formTop: fr.top,
+              formBottom: fr.bottom,
+              scrollTop: f.scrollTop,
+              windowScrollY: window.scrollY,
+            };
+          });
+          expect(box.windowScrollY, `${name}: window did not scroll`).toBe(0);
+          expect(box.top, `${name} top inside form: ${JSON.stringify(box)}`).toBeGreaterThanOrEqual(box.formTop - 0.5);
+          expect(box.bottom, `${name} bottom inside form: ${JSON.stringify(box)}`).toBeLessThanOrEqual(box.formBottom + 0.5);
+          expect(box.top, `${name} top below header`).toBeGreaterThanOrEqual(initial.headerBottom - 0.5);
+          expect(box.bottom, `${name} bottom inside viewport`).toBeLessThanOrEqual(size.height);
+          if (expectScrolled) expect(box.scrollTop, `${name}: form scrolled`).toBeGreaterThan(0);
+        };
+
+        const to = form.getByRole("textbox", { name: lang.to });
+        const since = form.getByRole("textbox", { name: lang.since });
+        const until = form.getByRole("textbox", { name: lang.until });
+        const hasLabel = form.locator("label", { hasText: lang.has });
+        const groupLabel = form.locator("label", { hasText: lang.group });
+
+        await revealAndCheck(to, lang.to);
+        for (const preset of lang.presets) {
+          await revealAndCheck(form.locator(".cds--radio-button__label", { hasText: preset }), preset);
+        }
+        await revealAndCheck(since, lang.since);
+        await revealAndCheck(until, lang.until);
+        await revealAndCheck(hasLabel, lang.has, true);
+        await hasLabel.click();
+        await expect(page).toHaveURL(/has%3Aattachment/);
+
+        await revealAndCheck(groupLabel, lang.group, true);
+        await groupLabel.click();
+        await expect(page).toHaveURL(/[?&]group=1(&|$)/);
+        expect(await page.evaluate(() => window.scrollY)).toBe(0);
+
+        // One calendar check per size: open from Until, check bounds, Tab into a day, two-step Escape.
+        const calendar = page.locator(".flatpickr-calendar.open");
+        await revealAndCheck(until, lang.until);
+        await until.click();
+        await expect(calendar).toBeVisible();
+        await animationsDone(calendar);
+        await syncFrames(page, 2);
+        if (size.height >= 360) {
+          await inViewport(page, calendar);
+        } else {
+          // At 1280×300 the 336 px calendar exceeds the viewport height: top stays >= 8,
+          // month header is visible, and it fits horizontally.
+          const cal = await calendar.evaluate((el) => {
+            const c = el.getBoundingClientRect();
+            const m = el.querySelector<HTMLElement>(".flatpickr-months")!.getBoundingClientRect();
+            return { top: c.top, left: c.left, right: c.right, monthsTop: m.top, monthsBottom: m.bottom };
+          });
+          expect(cal.top, `calendar top >= 8: ${JSON.stringify(cal)}`).toBeGreaterThanOrEqual(8);
+          expect(cal.left, `calendar left >= 0: ${JSON.stringify(cal)}`).toBeGreaterThanOrEqual(0);
+          expect(cal.right, `calendar right <= viewport width: ${JSON.stringify(cal)}`).toBeLessThanOrEqual(size.width);
+          expect(cal.monthsTop, "month header top inside viewport").toBeGreaterThanOrEqual(0);
+          expect(cal.monthsBottom, "month header bottom inside viewport").toBeLessThanOrEqual(size.height);
+        }
+
+        await page.keyboard.press("Tab");
+        await expect(calendar.locator(".flatpickr-day:focus")).toHaveCount(1);
+        await page.keyboard.press("Escape");
+        await expect(calendar).toHaveCount(0);
+        await expect(form).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(form).toHaveCount(0);
+        await expect(button).toBeFocused();
+      });
+    });
+  }
+}
+
+test.describe("health banner stability at 740×500, en-US (#323)", () => {
+  test.use({ viewport: { width: 740, height: 500 }, locale: "en-US" });
+
+  test("form stays stably capped below the header across 20 animation frames", async ({ page }) => {
+    await page.route(/\/api\/accounts$/, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const response = await route.fetch();
+      const data = (await response.json()) as AccountsResponse;
+      const own = data.accounts.filter((a) => a.kind === "imap" && !a.removed && a.enabled);
+      for (const a of own) a.sync.health = "ok";
+      own[0]!.sync.health = "failing";
+      if (own[1]) {
+        own[1].sync.health = "stale";
+      } else {
+        const extra = structuredClone(own[0]!);
+        extra.name = `${extra.name}-stale`;
+        extra.sync.health = "stale";
+        data.accounts.push(extra);
+      }
+      await route.fulfill({ response, json: data });
+    });
+
+    await page.goto("/");
+    await expect(page.locator(".health-banner")).toBeVisible();
+    await expect(page.getByRole("list", { name: "Messages" }).getByRole("button").first()).toBeVisible();
+
+    const button = page.getByRole("button", { name: "Filters", exact: true });
+    const form = page.getByRole("group", { name: "Filters", exact: true });
+    await button.click();
+    await expect(form).toBeVisible();
+    await expect(form).toHaveClass(/search-filters--scroll/);
+    await syncFrames(page, 6);
+
+    const samples = await page.evaluate(async () => {
+      const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const headerBottom = document.querySelector<HTMLElement>(".app-shell > .cds--header")!.getBoundingClientRect().bottom;
+      const rows: { top: number; bottom: number; capped: boolean }[] = [];
+      for (let i = 0; i < 20; i++) {
+        const el = document.querySelector<HTMLElement>(".search-filters")!;
+        const r = el.getBoundingClientRect();
+        rows.push({ top: Math.round(r.top), bottom: Math.round(r.bottom), capped: el.classList.contains("search-filters--scroll") });
+        await frame();
+      }
+      return { headerBottom, rows };
+    });
+
+    const first = samples.rows[0]!;
+    expect(first.capped, `form is capped: ${JSON.stringify(samples)}`).toBe(true);
+    expect(first.top, `form stays below header: ${JSON.stringify(samples)}`).toBeGreaterThanOrEqual(samples.headerBottom - 0.5);
+    expect(first.bottom, `form stays inside viewport: ${JSON.stringify(samples)}`).toBeLessThanOrEqual(500);
+    expect(samples.rows.every((r) => r.top === first.top && r.bottom === first.bottom && r.capped === first.capped), `bounds stay unchanged across 20 frames: ${JSON.stringify(samples.rows)}`).toBe(true);
   });
 });

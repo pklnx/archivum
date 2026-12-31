@@ -2,7 +2,7 @@
 // tokens of the search text as the inline panel did; the date range is a
 // Carbon DatePicker with an inclusive end and presets. flatpickr runs in
 // jsdom; the listener order of a real browser is covered by e2e/filters.spec.ts.
-import { useRef, useState } from "react";
+import { useRef, useState, type RefObject } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { FilterPanel, popoverHeightCap } from "./FilterPanel";
@@ -34,7 +34,21 @@ interface Seen {
 }
 
 /** The form with the search text and grouping as state, as App holds them. */
-function Form({ start, group: startGroup = false, seen, focus, onFocused }: { start: string; group?: boolean; seen: Seen; focus?: FocusRequest; onFocused?: (n: number) => void }) {
+function Form({
+  start,
+  group: startGroup = false,
+  seen,
+  focus,
+  onFocused,
+  anchor,
+}: {
+  start: string;
+  group?: boolean;
+  seen: Seen;
+  focus?: FocusRequest;
+  onFocused?: (n: number) => void;
+  anchor?: RefObject<HTMLElement | null>;
+}) {
   const [query, setQuery] = useState(start);
   const [group, setGroup] = useState(startGroup);
   const calendarOpen = useRef<() => boolean>(() => false);
@@ -42,6 +56,7 @@ function Form({ start, group: startGroup = false, seen, focus, onFocused }: { st
   return (
     <FilterPanel
       id="f"
+      anchor={anchor}
       query={query}
       setQuery={(q) => {
         seen.queries.push(q);
@@ -723,6 +738,30 @@ describe("popoverHeightCap (#309)", () => {
     expect(popoverHeightCap(154, 578, 150)).toBe(0);
     expect(popoverHeightCap(154, 578, 160)).toBe(0);
   });
+
+  it("caps forms placed above minTop or behind the header, measuring from max(minTop, top, anchorTop) (#323)", () => {
+    // Centered side placement pushed above the viewport (667×375): top < 0 even though top + h <= vh.
+    expect(popoverHeightCap(-64, 414, 375, 8, 48, 102)).toBe(265);
+    // Placed behind the 48 px header (740×360 without boundary): top = 0 < minTop = 48.
+    expect(popoverHeightCap(0, 340, 360, 8, 48, 102)).toBe(250);
+    // Without an anchor ref (anchorTop defaults to top), minTop still bounds the cap.
+    expect(popoverHeightCap(20, 300, 360, 8, 48)).toBe(304);
+    // Below-button narrow placement (#309): top > anchorTop keeps the exact #309 cap.
+    expect(popoverHeightCap(154, 578, 500, 8, 48, 110)).toBe(338);
+    // Fitting placement below the header stays uncapped.
+    expect(popoverHeightCap(56, 414, 500, 8, 48, 56)).toBeNull();
+  });
+
+  it("keeps a capped centered form capped when a banner lowers the anchor button, and uncaps only when it fits from start (#323)", () => {
+    // Health-banner stability case: capping moved top down to 84 (>= 48) so 84 + 385 <= 480,
+    // but start = max(48, 84, 200) = 200 and 200 + 385 > 480, so it must stay capped at 272.
+    expect(popoverHeightCap(84, 385, 480, 8, 48, 200, true)).toBe(272);
+    // Once the viewport grows enough to fit naturalHeight from start, it uncaps.
+    expect(popoverHeightCap(84, 385, 585, 8, 48, 200, true)).toBeNull();
+    // If anchorTop sits above minTop, minTop governs start.
+    expect(popoverHeightCap(20, 320, 360, 8, 48, 30, true)).toBe(304);
+    expect(popoverHeightCap(20, 300, 360, 8, 48, 30, true)).toBeNull();
+  });
 });
 
 describe("FilterPanel height cap and scroll inside a popover (#309)", () => {
@@ -735,16 +774,37 @@ describe("FilterPanel height cap and scroll inside a popover (#309)", () => {
     for (const [, cb] of batch) cb(0);
   };
 
-  function renderInPopover(options: { top: number; naturalHeight: number; viewportHeight: number; focus?: FocusRequest }) {
-    const state = { top: options.top, naturalHeight: options.naturalHeight, viewportHeight: options.viewportHeight };
+  function renderInPopover(options: { top: number; naturalHeight: number; viewportHeight: number; focus?: FocusRequest; headerBottom?: number; anchorTop?: number }) {
+    const state = {
+      top: options.top,
+      naturalHeight: options.naturalHeight,
+      viewportHeight: options.viewportHeight,
+      headerBottom: options.headerBottom,
+      anchorTop: options.anchorTop,
+    };
     Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, get: () => state.viewportHeight });
     onTestFinished(() => void delete (document.documentElement as { clientHeight?: number }).clientHeight);
 
+    const anchorRef: RefObject<HTMLButtonElement | null> = { current: null };
     const view = render(
-      <div className="filter-popover__content">
-        <Form start="" seen={{ queries: [], groups: [] }} focus={options.focus} />
-      </div>,
+      <>
+        {options.headerBottom !== undefined && <header className="cds--header" />}
+        {options.anchorTop !== undefined && <button type="button" ref={anchorRef} />}
+        <div className="filter-popover__content">
+          <Form start="" seen={{ queries: [], groups: [] }} focus={options.focus} anchor={options.anchorTop !== undefined ? anchorRef : undefined} />
+        </div>
+      </>,
     );
+    const header = view.container.querySelector<HTMLElement>(".cds--header");
+    if (header) {
+      header.getBoundingClientRect = () => ({ top: 0, bottom: state.headerBottom ?? 0, left: 0, right: 740, width: 740, height: state.headerBottom ?? 0, x: 0, y: 0 }) as DOMRect;
+    }
+    if (anchorRef.current) {
+      anchorRef.current.getBoundingClientRect = () => {
+        const t = state.anchorTop ?? 0;
+        return { top: t, bottom: t + 40, left: 680, right: 720, width: 40, height: 40, x: 680, y: t } as DOMRect;
+      };
+    }
     const popover = view.container.querySelector<HTMLElement>(".filter-popover__content")!;
     const form = view.container.querySelector<HTMLElement>(".search-filters")!;
     let scrollTop = 0;
@@ -913,5 +973,37 @@ describe("FilterPanel height cap and scroll inside a popover (#309)", () => {
     await Promise.resolve();
     expect(frames.size).toBe(0);
     expect(form.classList.contains("search-filters--scroll")).toBe(false);
+  });
+
+  it("caps a form placed behind .cds--header using the anchor ref, and stays capped when Floating UI re-centers it (#323)", async () => {
+    const { popover, form, state } = renderInPopover({
+      top: 28,
+      naturalHeight: 385,
+      viewportHeight: 480,
+      headerBottom: 48,
+      anchorTop: 200,
+    });
+    flushOneFrame();
+    flushOneFrame();
+    // top (28) < headerBottom (48): capped from anchorTop (200) -> 480 - 200 - 8 = 272.
+    expect(form.classList.contains("search-filters--scroll")).toBe(true);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("272px");
+
+    // Floating UI re-centers the shorter capped form to top = 84 (below header, 84 + 385 <= 480):
+    // applyCap sees capped = true and keeps the cap instead of oscillating.
+    state.top = 84;
+    popover.style.transform = "translate(80px, 84px)";
+    await Promise.resolve();
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(true);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("272px");
+
+    // Growing the viewport enough for anchorTop + naturalHeight clears the cap.
+    state.viewportHeight = 600;
+    window.dispatchEvent(new Event("resize"));
+    flushOneFrame();
+    flushOneFrame();
+    expect(form.classList.contains("search-filters--scroll")).toBe(false);
+    expect(form.style.getPropertyValue("--filter-max-block-size")).toBe("");
   });
 });
