@@ -1,10 +1,17 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pklnx/archivum/internal/store/storetest"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(storetest.Main(m))
+}
 
 func TestParseNow(t *testing.T) {
 	wall := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)

@@ -10,6 +10,15 @@ import { parseQuery, setToken, type TokenKey } from "./searchSyntax";
 import { md, useMediaQuery } from "./breakpoints";
 import type { FilterField, FocusRequest } from "./SearchFilters";
 
+/**
+ * Maximum block size in px for an overflowing filter form inside its popover,
+ * or null when the form fits inside the layout viewport as placed (pklnx/archivum#309).
+ */
+export function popoverHeightCap(top: number, naturalHeight: number, viewportHeight: number, gap = 8): number | null {
+  if (viewportHeight <= 0 || naturalHeight <= 0 || top + naturalHeight <= viewportHeight) return null;
+  return Math.max(0, Math.floor(viewportHeight - top - gap));
+}
+
 interface Props {
   /** The base of the field ids. */
   id: string;
@@ -61,6 +70,69 @@ export function FilterPanel({ id, query, setQuery, group, setGroup, focus, onFoc
     };
   }, [calendarOpen]);
 
+  const formRef = useRef<HTMLDivElement | null>(null);
+  // Cap and scroll .search-filters when it overflows the layout viewport height
+  // below its placed top (pklnx/archivum#309). Wait two animation frames uncapped
+  // on mount and resize so Floating UI measures the natural height and can flip
+  // placement (e.g. de-DE 1280x500 to right-start) before any cap is applied.
+  useEffect(() => {
+    const form = formRef.current;
+    const popover = form?.closest<HTMLElement>(".filter-popover__content");
+    if (!form || !popover) return;
+    const applyCap = () => {
+      const cap = popoverHeightCap(form.getBoundingClientRect().top, form.scrollHeight, document.documentElement.clientHeight);
+      form.classList.toggle("search-filters--scroll", cap !== null);
+      if (cap === null) form.style.removeProperty("--filter-max-block-size");
+      else form.style.setProperty("--filter-max-block-size", `${cap}px`);
+    };
+    const revealFocused = () => {
+      if (!form.classList.contains("search-filters--scroll")) return;
+      const target = document.activeElement;
+      if (!target || !form.contains(target)) return;
+      const item = (target.closest(".cds--form-item") ?? target).getBoundingClientRect();
+      const box = form.getBoundingClientRect();
+      if (item.bottom > box.bottom) form.scrollTop += item.bottom - box.bottom + 8;
+      else if (item.top < box.top) form.scrollTop -= box.top - item.top + 8;
+    };
+    let raf = 0;
+    let moFrame = 0;
+    let settling = false;
+    let kept = 0;
+    const settle = () => {
+      if (!settling) kept = form.scrollTop;
+      settling = true;
+      form.classList.remove("search-filters--scroll");
+      form.style.removeProperty("--filter-max-block-size");
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = requestAnimationFrame(() => {
+          settling = false;
+          applyCap();
+          form.scrollTop = kept;
+          revealFocused();
+        });
+      });
+    };
+    // Defer style-mutation re-checks to an animation frame: Floating UI writes
+    // the popover's style during a ResizeObserver delivery, and resizing the
+    // observed element synchronously triggers a WebKit ResizeObserver loop error.
+    const mo = new MutationObserver(() => {
+      cancelAnimationFrame(moFrame);
+      moFrame = requestAnimationFrame(() => {
+        if (!settling) applyCap();
+      });
+    });
+    mo.observe(popover, { attributes: true, attributeFilter: ["style"] });
+    window.addEventListener("resize", settle);
+    settle();
+    return () => {
+      cancelAnimationFrame(raf);
+      cancelAnimationFrame(moFrame);
+      mo.disconnect();
+      window.removeEventListener("resize", settle);
+    };
+  }, []);
+
   const request = focus?.n ?? 0;
   const field = focus?.field;
   const acknowledge = useRef(onFocused);
@@ -101,7 +173,7 @@ export function FilterPanel({ id, query, setQuery, group, setGroup, focus, onFoc
   );
   return (
     // A layer up from the list, so the fields contrast with the popover.
-    <Layer role="group" aria-label={t.filters} className="search-filters" onKeyDownCapture={onKeyDownCapture}>
+    <Layer ref={formRef} role="group" aria-label={t.filters} className="search-filters" onKeyDownCapture={onKeyDownCapture}>
       {text("from", t.from)}
       {text("to", t.toOrCc)}
       <RadioButtonGroup

@@ -307,6 +307,28 @@ func showRows(rows []store.MessageSummary) string {
 	return b.String()
 }
 
+// plainList returns up to maxRows reference results from PlainTextSearch
+// starting at the beginning of the list. Because searchParams clamps Limit
+// to 500, it continues with the cursor only if a fixture ever returns a full
+// 500-row chunk before reaching maxRows.
+func (w *textWorld) plainList(f store.SearchFilter, threads bool, maxRows int) []store.MessageSummary {
+	w.t.Helper()
+	f.CursorAt, f.CursorSHA = nil, ""
+	all := []store.MessageSummary{}
+	for len(all) < maxRows {
+		f.Limit = min(maxRows-len(all), 500)
+		chunk, err := w.st.PlainTextSearch(w.ctx, f, threads)
+		w.must(err)
+		all = append(all, chunk...)
+		if len(chunk) < f.Limit {
+			break
+		}
+		last := chunk[len(chunk)-1]
+		f.CursorAt, f.CursorSHA = &last.SortAt, last.SHA256
+	}
+	return all
+}
+
 // eachTextWorld runs fn on an archive whose accounts have stores of their
 // own, on one whose group shares a store, and on both after an upgrade in
 // the middle of the storage split.
@@ -348,12 +370,17 @@ func TestTextSearchEqual(t *testing.T) {
 				if threads {
 					list = w.st.SearchThreads
 				}
+				const maxPages = 4
+				all := w.plainList(f, threads, maxPages*f.Limit)
 				f.CursorAt, f.CursorSHA = nil, ""
-				for range 4 {
+				for page := range maxPages {
 					got, err := list(w.ctx, f)
 					w.must(err)
-					want, err := w.st.PlainTextSearch(w.ctx, f, threads)
-					w.must(err)
+					offset := page * f.Limit
+					want := []store.MessageSummary{}
+					if offset < len(all) {
+						want = all[offset:min(offset+f.Limit, len(all))]
+					}
 					compared++
 					found[name] += len(want)
 					if !reflect.DeepEqual(got, want) {
@@ -404,12 +431,17 @@ func TestListEqual(t *testing.T) {
 				if threads {
 					list = w.st.SearchThreads
 				}
+				const maxPages = 60
+				all := w.plainList(f, threads, maxPages*f.Limit)
 				f.CursorAt, f.CursorSHA = nil, ""
-				for range 60 {
+				for page := range maxPages {
 					got, err := list(w.ctx, f)
 					w.must(err)
-					want, err := w.st.PlainTextSearch(w.ctx, f, threads)
-					w.must(err)
+					offset := page * f.Limit
+					want := []store.MessageSummary{}
+					if offset < len(all) {
+						want = all[offset:min(offset+f.Limit, len(all))]
+					}
 					found[name] += len(want)
 					found["folder "+f.Folder] += len(want)
 					if !reflect.DeepEqual(got, want) {
