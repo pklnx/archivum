@@ -772,15 +772,10 @@ func (s *Store) FinishFill(ctx context.Context, id int64, status, errText string
 	return s.finishFill(ctx, id, nil, status, errText, false)
 }
 
-// FinishFillUnhealthy is FinishFill, but a recurring fill's run counts as
-// a failure in its health whatever the status: a partial run that leaves
-// a folder stuck (a message over the size cap) must alert.
-func (s *Store) FinishFillUnhealthy(ctx context.Context, id int64, status, errText string) error {
-	return s.finishFill(ctx, id, nil, status, errText, true)
-}
-
-// FinishFillRun is FinishFill (or FinishFillUnhealthy when unhealthy is
-// true) for a specific run: if the fill was stopped and resumed or
+// FinishFillRun is FinishFill for a specific run; when unhealthy is true,
+// a recurring fill's run counts as a failure in its health whatever the
+// status (a partial run that leaves a folder stuck behind a message over
+// the size cap must alert). If the fill was stopped and resumed or
 // switched on meanwhile, it leaves the new run untouched and returns
 // ErrFillSuperseded.
 func (s *Store) FinishFillRun(ctx context.Context, run FillRun, status, errText string, unhealthy bool) error {
@@ -968,14 +963,8 @@ func (s *Store) SetFillInterval(ctx context.Context, id int64, interval *time.Du
 	})
 }
 
-// SetFillUnconfirmed records the trash and spam folders a run of a
-// recurring fill skipped.
-func (s *Store) SetFillUnconfirmed(ctx context.Context, id int64, folders []string) error {
-	return s.q.SetFillUnconfirmed(ctx, db.SetFillUnconfirmedParams{ID: id, Folders: nonNil(folders)})
-}
-
-// SetFillUnconfirmedForRun is SetFillUnconfirmed while run is still the
-// fill's active run.
+// SetFillUnconfirmedForRun records the trash and spam folders a run of a
+// recurring fill skipped, while run is still the fill's active run.
 func (s *Store) SetFillUnconfirmedForRun(ctx context.Context, run FillRun, folders []string) error {
 	ctx = withTxSlot(ctx)
 	return s.inTx(ctx, func(q *db.Queries) error {
