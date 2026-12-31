@@ -72,6 +72,7 @@ export function App({ user, logout, logoutError, auditor }: Props) {
   const prefixed = hasPrefix(query) || state.group === "1";
   // Closed to start with on every width (maintainer decision on #286; it replaces #195's open panel).
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [shellBody, setShellBody] = useState<HTMLDivElement | null>(null);
   const filtersId = useId();
   const filtersButton = useRef<HTMLButtonElement>(null);
   // Whether the form's calendar is open right now (FilterPanel sets it while
@@ -491,7 +492,7 @@ export function App({ user, logout, logoutError, auditor }: Props) {
           setFoldersOpen(false);
         }}
       />
-      <div className="app-shell__body">
+      <div ref={setShellBody} className="app-shell__body">
       <div inert={pageInert}>
         {logoutError && (
           <InlineNotification
@@ -658,6 +659,7 @@ export function App({ user, logout, logoutError, auditor }: Props) {
                 open={filtersOpen}
                 align="bottom-end"
                 autoAlign
+                autoAlignBoundary={shellBody ?? undefined}
                 onRequestClose={() => !calendarOpen.current() && setFiltersOpen(false)}
               >
                 <IconButton
@@ -679,6 +681,7 @@ export function App({ user, logout, logoutError, auditor }: Props) {
                     <LazyView inline>
                       <FilterPanel
                         id={filtersId}
+                        anchor={filtersButton}
                         query={query}
                         setQuery={setQuery}
                         group={state.group === "1"}
