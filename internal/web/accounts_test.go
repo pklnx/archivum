@@ -76,6 +76,7 @@ type manageOptions struct {
 	beforeRun         func(ctx context.Context, fillID int64)
 	afterRun          func()
 	fillerBeforeRun   func(fillID int64)
+	fillerProgress    func(store.FillFolder)
 	aroundFillEnqueue func(ctx context.Context, fillID int64, enqueue func())
 }
 
@@ -114,7 +115,10 @@ func newManageFixtureWith(t *testing.T, o manageOptions, users ...*imapmemserver
 	runner := &archive.Runner{Syncer: syncer, Schedule: sched, CheckEvery: 10 * time.Millisecond,
 		BeforeSync: o.beforeSync, AfterSync: afterSync}
 	fills := &archive.FillRunner{
-		Filler:     &archive.Filler{Store: st, Blobs: blobs, Sealer: sealer, Logger: log, IMAP: imapSettings, BeforeRun: o.fillerBeforeRun},
+		Filler: &archive.Filler{
+			Store: st, Blobs: blobs, Sealer: sealer, Logger: log, IMAP: imapSettings,
+			BeforeRun: o.fillerBeforeRun, Progress: o.fillerProgress,
+		},
 		Schedule:   sched,
 		CheckEvery: 10 * time.Millisecond,
 		BeforeRun:  o.beforeRun,

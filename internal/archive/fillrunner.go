@@ -293,7 +293,7 @@ func (r *FillRunner) runClaimed(ctx context.Context, id int64) bool {
 	fill, err := r.Filler.Run(ctx, id)
 	switch {
 	case errors.Is(err, ErrFillBusy), errors.Is(err, ErrFillSkipped), errors.Is(err, store.ErrFillNotRunning),
-		errors.Is(err, store.ErrNotFound):
+		errors.Is(err, store.ErrFillSuperseded), errors.Is(err, store.ErrNotFound):
 		log.Debug("fill skipped", "reason", err)
 		return true
 	case ctx.Err() != nil:

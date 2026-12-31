@@ -314,6 +314,109 @@ func TestFillDuplicateEnqueueRunsOnce(t *testing.T) {
 	}
 }
 
+// TestFillRestartDuringRunAPI (#315): stopping and resuming a recurring fill,
+// or cancelling and switching on a one-time fill, over HTTP while the first
+// run is still inside a batch runs the newly queued fill at once and imports
+// the new mail.
+func TestFillRestartDuringRunAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recurring bool
+	}{
+		{"resumed", true},
+		{"switched_on", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			u := imapmemserver.NewUser("alice@example.com", "secret")
+			imaptest.CreateMailboxes(t, u, "INBOX")
+			imaptest.AppendAt(t, u, "INBOX", fillTestMessage("m1"), now.Add(-48*time.Hour))
+
+			var runs atomic.Int32
+			var atBatch atomic.Bool
+			var inBatch testwait.Signal
+			goOn := make(chan struct{})
+			stopHold := make(chan struct{})
+			var releaseHold sync.Once
+			unblock := func() { releaseHold.Do(func() { close(goOn) }) }
+			t.Cleanup(func() { close(stopHold) })
+
+			var once sync.Once
+			f := newManageFixtureWith(t, manageOptions{
+				sched:           archive.Schedule{Sync: 6 * time.Hour, SyncMin: time.Hour},
+				fillerBeforeRun: func(int64) { runs.Add(1) },
+				fillerProgress: func(store.FillFolder) {
+					once.Do(func() {
+						atBatch.Store(true)
+						inBatch.Notify()
+						select {
+						case <-goOn:
+						case <-stopHold:
+						}
+					})
+				},
+			}, u)
+
+			ctx := context.Background()
+			tester, err := f.st.GetUserByName(ctx, "tester")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.st.CreateSMTPAccount(ctx, &store.Account{Name: "acc", Enabled: true, OwnerID: &tester.ID}, []string{"acc@archive.test"}); err != nil {
+				t.Fatal(err)
+			}
+
+			auditBefore := len(auditLog(t, f.st))
+			body := f.fillBody("secret")
+			if tc.recurring {
+				body["keepRunning"] = true
+			} else {
+				body["before"] = now.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+			}
+			var started struct {
+				ID int64 `json:"id"`
+			}
+			if err := json.Unmarshal(f.do("POST", "/api/accounts/acc/fills", body, http.StatusAccepted), &started); err != nil {
+				t.Fatal(err)
+			}
+
+			testwait.Until(t, &inBatch, "the first run to reach Progress", atBatch.Load)
+			path := fmt.Sprintf("/api/accounts/acc/fills/%d", started.ID)
+			func() {
+				defer unblock()
+				if tc.recurring {
+					f.do("PATCH", path, map[string]any{"keepRunning": false}, http.StatusNoContent)
+					imaptest.AppendAt(t, u, "INBOX", fillTestMessage("m2"), now.Add(-3*time.Hour))
+					f.do("POST", path+"/resume", map[string]any{"password": "secret"}, http.StatusAccepted)
+				} else {
+					f.do("POST", path+"/cancel", nil, http.StatusNoContent)
+					imaptest.AppendAt(t, u, "INBOX", fillTestMessage("m2"), now.Add(-3*time.Hour))
+					f.do("PATCH", path, map[string]any{"keepRunning": true, "password": "secret"}, http.StatusAccepted)
+				}
+			}()
+
+			fill := f.waitFillID("acc", started.ID, store.FillOK)
+			if got := runs.Load(); got != 2 {
+				t.Errorf("Filler.Run calls = %d, want 2", got)
+			}
+			if !fill.KeepRunning {
+				t.Errorf("KeepRunning = false, want true")
+			}
+			wantInbox := store.FillCounts{Scanned: 2, Imported: 1, New: 1, Present: 1}
+			if tc.recurring {
+				// ResumeFill keeps last_uid=1 from batch 1 and scans m2.
+				wantInbox = store.FillCounts{Scanned: 1, Imported: 1, New: 1}
+			}
+			checkInboxCounts(t, tc.name, fill.Folders, wantInbox)
+			for _, e := range newEntries(t, f.st, auditBefore) {
+				if e.Action == "data.fill_done" {
+					t.Errorf("unexpected data.fill_done entry: %s", e.Details)
+				}
+			}
+		})
+	}
+}
+
 func TestRecurringFillAPI(t *testing.T) {
 	run := func(t *testing.T, afterClaim bool) {
 		// tried holds the IDs of the fills whose run the fill runner has

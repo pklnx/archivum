@@ -786,6 +786,21 @@ func (s *Store) DeleteExpiredSessions(ctx context.Context, idleCutoff time.Time)
 // waits for no row lock of ours. Each transaction inserts at most one user
 // agent, so every wait chain ends. After such a wait the insert returns no
 // row, and resolveUserAgent looks once more.
+type txKey struct{}
+
+type txSlot struct{ tx pgx.Tx }
+
+func withTxSlot(ctx context.Context) context.Context {
+	return context.WithValue(ctx, txKey{}, &txSlot{})
+}
+
+func txFrom(ctx context.Context) pgx.Tx {
+	if s, _ := ctx.Value(txKey{}).(*txSlot); s != nil {
+		return s.tx
+	}
+	return nil
+}
+
 func (s *Store) inTx(ctx context.Context, fn func(*db.Queries) error) error {
 	p, _ := ctx.Value(auditKey{}).(*pendingAudit)
 	if p != nil && p.written {
@@ -802,6 +817,9 @@ func (s *Store) inTx(ctx context.Context, fn func(*db.Queries) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if slot, _ := ctx.Value(txKey{}).(*txSlot); slot != nil {
+		slot.tx = tx
+	}
 	q := s.q.WithTx(tx)
 	if err := fn(q); err != nil {
 		return err

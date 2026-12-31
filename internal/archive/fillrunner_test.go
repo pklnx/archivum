@@ -3,6 +3,7 @@ package archive_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 
 	"github.com/pklnx/archivum/internal/archive"
+	"github.com/pklnx/archivum/internal/imapsync"
 	"github.com/pklnx/archivum/internal/imaptest"
 	"github.com/pklnx/archivum/internal/store"
 	"github.com/pklnx/archivum/internal/testwait"
@@ -205,7 +207,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 		f := newFixture(t, u)
 		acc := f.smtpAccount()
 
-		var fillerRuns, afterRuns, reads atomic.Int64
+		var fillerRuns, reads atomic.Int64
 		var ran, read testwait.Signal
 		filler := f.recurringFiller(c)
 		filler.BeforeRun = func(int64) { fillerRuns.Add(1) }
@@ -218,7 +220,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 				read.Notify()
 				return c.Now()
 			},
-			AfterRun: func() { afterRuns.Add(1); ran.Notify() },
+			AfterRun: ran.Notify,
 		}
 		runRunner(t, f.ctx, r.Run)
 		// Wait for the startup pass (enqueueRunning + enqueueDue) so Run is
@@ -227,11 +229,11 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 
 		seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(f.sealer, id, "secret") }
 		var fill *store.Fill
-		waitOK := func(wantAfter int64, what string) *store.Fill {
+		waitOK := func(what string) *store.Fill {
 			t.Helper()
 			var got *store.Fill
 			testwait.Until(t, &ran, what, func() bool {
-				if afterRuns.Load() < wantAfter {
+				if len(r.PendingFills()) != 0 {
 					return false
 				}
 				var err error
@@ -253,7 +255,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Enqueue(fill.ID, acc.ID)
-		got := waitOK(1, "new one-time fill to finish")
+		got := waitOK("new one-time fill to finish")
 		if fillerRuns.Load() != 1 || folderOf(got, "INBOX").Counts != (store.FillCounts{Scanned: 2, Imported: 1, New: 1, AfterCutoff: 1}) {
 			t.Fatalf("new one-time fill: runs=%d INBOX=%+v", fillerRuns.Load(), folderOf(got, "INBOX").Counts)
 		}
@@ -263,7 +265,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Enqueue(fill.ID, acc.ID)
-		got = waitOK(2, "switched-on recurring fill to finish")
+		got = waitOK("switched-on recurring fill to finish")
 		if fillerRuns.Load() != 2 || !got.KeepRunning ||
 			folderOf(got, "INBOX").Counts != (store.FillCounts{Scanned: 2, Imported: 1, New: 1, Present: 1}) {
 			t.Fatalf("switched-on fill: runs=%d fill=%+v INBOX=%+v", fillerRuns.Load(), got, folderOf(got, "INBOX").Counts)
@@ -278,7 +280,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Enqueue(fill.ID, acc.ID)
-		got = waitOK(3, "resumed recurring fill to finish")
+		got = waitOK("resumed recurring fill to finish")
 		wantResumed := store.FillCounts{Scanned: 1, Imported: 1, New: 1}
 		if fillerRuns.Load() != 3 || !got.KeepRunning || got.RunStartedAt == nil || folderOf(got, "INBOX").Counts != wantResumed {
 			t.Fatalf("resumed fill: runs=%d fill=%+v INBOX=%+v", fillerRuns.Load(), got, folderOf(got, "INBOX").Counts)
@@ -288,7 +290,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 		startedAt := *got.RunStartedAt
 		c.Add(startedAt.Add(time.Hour).Sub(c.Now()))
 		r.Enqueue(fill.ID, acc.ID)
-		testwait.Until(t, &ran, "the not-due claim to finish", func() bool { return afterRuns.Load() == 4 })
+		testwait.Until(t, &ran, "the not-due claim to finish", func() bool { return len(r.PendingFills()) == 0 })
 		got, err := f.store.GetFill(f.ctx, fill.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -302,7 +304,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 		dueAt := startedAt.Add(6*time.Hour + time.Minute)
 		c.Add(dueAt.Sub(c.Now()))
 		r.Enqueue(fill.ID, acc.ID)
-		testwait.Until(t, &ran, "the due recurring run to finish", func() bool { return afterRuns.Load() == 5 })
+		testwait.Until(t, &ran, "the due recurring run to finish", func() bool { return len(r.PendingFills()) == 0 })
 		got, err = f.store.GetFill(f.ctx, fill.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -321,7 +323,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 		f := newFixture(t, u)
 		acc := f.smtpAccount()
 
-		var fillerRuns, afterRuns, reads atomic.Int64
+		var fillerRuns, reads atomic.Int64
 		var ran, read testwait.Signal
 		filler := f.recurringFiller(c)
 		filler.BeforeRun = func(int64) { fillerRuns.Add(1) }
@@ -334,7 +336,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 				read.Notify()
 				return c.Now()
 			},
-			AfterRun: func() { afterRuns.Add(1); ran.Notify() },
+			AfterRun: ran.Notify,
 		}
 		seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(f.sealer, id, "secret") }
 		var switchOnce sync.Once
@@ -370,7 +372,7 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 		r.Enqueue(fill.ID, acc.ID)
 		var got *store.Fill
 		testwait.Until(t, &ran, "the switched-on recurring fill to reach ok", func() bool {
-			if afterRuns.Load() < 2 {
+			if len(r.PendingFills()) != 0 {
 				return false
 			}
 			var err error
@@ -381,6 +383,166 @@ func TestFillRunnerStartsAtOnce(t *testing.T) {
 		})
 		if fillerRuns.Load() != 2 || folderOf(got, "INBOX").Counts != (store.FillCounts{Scanned: 2, Imported: 1, New: 1, Present: 1}) {
 			t.Fatalf("switched-on before release: runs=%d INBOX=%+v", fillerRuns.Load(), folderOf(got, "INBOX").Counts)
+		}
+	})
+}
+
+// TestFillRunnerRestartDuringRun (#315): a fill that is stopped and resumed
+// (or cancelled and switched on) while its run is still in progress aborts
+// the superseded run without finishing or failing the new one, and runs the
+// queued replacement at once.
+func TestFillRunnerRestartDuringRun(t *testing.T) {
+	sched := archive.Schedule{Sync: 6 * time.Hour, SyncMin: 5 * time.Minute}
+	for _, tc := range []struct {
+		name      string
+		recurring bool
+	}{
+		{"resumed", true},
+		{"switched_on", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			c := &clock{now: now}
+			u := imapmemserver.NewUser("alice@example.com", "secret")
+			imaptest.CreateMailboxes(t, u, "INBOX")
+			// BatchSize is 2: batch 1 processes m1 and m2, leaving m3 for batch 2.
+			imaptest.AppendAt(t, u, "INBOX", fillMessage("m1"), now.Add(-48*time.Hour))
+			imaptest.AppendAt(t, u, "INBOX", fillMessage("m2"), now.Add(-36*time.Hour))
+			imaptest.AppendAt(t, u, "INBOX", fillMessage("m3"), now.Add(-3*time.Hour))
+			f := newFixture(t, u)
+			acc := f.smtpAccount()
+			seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(f.sealer, id, "secret") }
+			cutoff := now.Add(-24 * time.Hour)
+			fill := &store.Fill{
+				AccountID: acc.ID, Host: f.host, Port: f.port, TLSMode: store.TLSModeNone,
+				Username: "alice@example.com", KeepRunning: tc.recurring,
+			}
+			if !tc.recurring {
+				fill.Cutoff = &cutoff
+			}
+			if err := f.store.CreateFill(f.ctx, fill, seal); err != nil {
+				t.Fatal(err)
+			}
+
+			var runs, after atomic.Int32
+			var ran testwait.Signal
+			var once sync.Once
+			var r *archive.FillRunner
+			filler := f.recurringFiller(c)
+			filler.BeforeRun = func(int64) { runs.Add(1) }
+			// Progress runs after batch 1 committed, before CheckFillRun and batch 2.
+			filler.Progress = func(store.FillFolder) {
+				once.Do(func() {
+					imaptest.AppendAt(t, u, "INBOX", fillMessage("m4"), now.Add(-3*time.Hour))
+					if err := f.store.CancelFill(f.ctx, fill.ID); err != nil {
+						t.Errorf("CancelFill: %v", err)
+						return
+					}
+					var err error
+					if tc.recurring {
+						err = f.store.ResumeFill(f.ctx, fill.ID, seal)
+					} else {
+						err = f.store.SetFillRecurring(f.ctx, fill.ID, nil, nil, seal)
+					}
+					if err != nil {
+						t.Errorf("restart fill: %v", err)
+						return
+					}
+					r.Enqueue(fill.ID, acc.ID)
+				})
+			}
+			r = &archive.FillRunner{
+				Filler:     filler,
+				Now:        c.Now,
+				CheckEvery: time.Hour,
+				Schedule:   sched,
+				AfterRun:   func() { after.Add(1); ran.Notify() },
+			}
+			runRunner(t, f.ctx, r.Run)
+			testwait.Until(t, &ran, "both claims to end", func() bool {
+				return after.Load() >= 2 && len(r.PendingFills()) == 0
+			})
+			got, err := f.store.GetFill(f.ctx, fill.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantInbox := store.FillCounts{Scanned: 4, Imported: 2, New: 2, Present: 2}
+			if tc.recurring {
+				// ResumeFill keeps last_uid=2 from batch 1 and scans m3 and m4.
+				wantInbox = store.FillCounts{Scanned: 2, Imported: 2, New: 2}
+			}
+			inbox := folderOf(got, "INBOX")
+			if runs.Load() != 2 || got.Status != store.FillOK || !got.KeepRunning || !inbox.Done || inbox.Counts != wantInbox {
+				t.Errorf("runs=%d status=%s keep=%v INBOX=%+v, want 2 runs, ok, keepRunning and %+v",
+					runs.Load(), got.Status, got.KeepRunning, inbox, wantInbox)
+			}
+			var fillDone int
+			_ = f.store.ExportAudit(f.ctx, store.AuditFilter{Since: now.Add(-time.Hour), Until: now.Add(time.Hour)},
+				func(rec store.AuditRecord) error {
+					if rec.Action == "data.fill_done" {
+						fillDone++
+					}
+					return nil
+				})
+			if fillDone != 0 {
+				t.Errorf("data.fill_done entries = %d, want 0", fillDone)
+			}
+		})
+	}
+
+	t.Run("failed_old_run", func(t *testing.T) {
+		now := time.Now()
+		c := &clock{now: now}
+		u := imapmemserver.NewUser("alice@example.com", "secret")
+		imaptest.CreateMailboxes(t, u, "INBOX")
+		imaptest.AppendAt(t, u, "INBOX", fillMessage("m1"), now.Add(-48*time.Hour))
+		f := newFixture(t, u)
+		acc := f.smtpAccount()
+		seal := func(id int64) ([]byte, error) { return archive.SealFillPassword(f.sealer, id, "secret") }
+		fill := f.createRecurringFill(acc, "secret")
+
+		var runs, after, dials atomic.Int32
+		var ran testwait.Signal
+		var r *archive.FillRunner
+		filler := f.recurringFiller(c)
+		filler.BeforeRun = func(int64) { runs.Add(1) }
+		filler.Dial = func(dctx context.Context, cfg imapsync.Config) (*imapsync.Conn, error) {
+			if dials.Add(1) == 1 {
+				imaptest.AppendAt(t, u, "INBOX", fillMessage("m2"), now.Add(-3*time.Hour))
+				if err := f.store.CancelFill(f.ctx, fill.ID); err != nil {
+					t.Errorf("CancelFill: %v", err)
+				} else if err := f.store.ResumeFill(f.ctx, fill.ID, seal); err != nil {
+					t.Errorf("ResumeFill: %v", err)
+				} else {
+					r.Enqueue(fill.ID, acc.ID)
+				}
+				return nil, errors.New("connection reset")
+			}
+			return imapsync.Dial(dctx, cfg)
+		}
+		r = &archive.FillRunner{
+			Filler:     filler,
+			Now:        c.Now,
+			CheckEvery: time.Hour,
+			Schedule:   sched,
+			AfterRun:   func() { after.Add(1); ran.Notify() },
+		}
+		runRunner(t, f.ctx, r.Run)
+		testwait.Until(t, &ran, "both claims to end", func() bool {
+			return after.Load() >= 2 && len(r.PendingFills()) == 0
+		})
+		got, err := f.store.GetFill(f.ctx, fill.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantInbox := store.FillCounts{Scanned: 2, Imported: 2, New: 2}
+		if runs.Load() != 2 || got.Status != store.FillOK || folderOf(got, "INBOX").Counts != wantInbox {
+			t.Errorf("runs=%d status=%s INBOX=%+v, want 2 runs, ok and %+v",
+				runs.Load(), got.Status, folderOf(got, "INBOX").Counts, wantInbox)
+		}
+		if h, err := f.store.FillHealth(f.ctx, nil); err != nil || h[fill.ID] == nil ||
+			h[fill.ID].FailureStreak != 0 || h[fill.ID].LastSuccessAt == nil {
+			t.Errorf("health = %+v, err = %v; want streak 0 with last success", h[fill.ID], err)
 		}
 	})
 }
