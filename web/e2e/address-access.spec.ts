@@ -253,11 +253,13 @@ test("a last day before the first is refused, typed or picked in the calendar", 
   await expect(section.getByLabel("Received until")).toHaveValue("01/15/2020");
 
   // Picked in the calendar: a day before today (the first day starts at
-  // today), the first of this month or of the last one.
+  // today in UTC), the first of the previous month. Stepping back one
+  // month always stays before today even when the browser's zone is
+  // already on the first of the next month.
   await section.getByLabel("Received until").fill("");
   await section.getByLabel("Received until").click();
   const calendar = page.locator(".flatpickr-calendar.open");
-  if (new Date().getDate() === 1) await calendar.locator(".flatpickr-prev-month").click();
+  await calendar.locator(".flatpickr-prev-month").click();
   await calendar.locator(".flatpickr-day:not(.prevMonthDay):not(.nextMonthDay)").first().click();
   const picked = await section.getByLabel("Received until").inputValue();
   expect(picked).not.toBe("");
