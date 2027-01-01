@@ -17,6 +17,7 @@ import (
 	"github.com/pklnx/archivum/internal/crypto"
 	"github.com/pklnx/archivum/internal/store"
 	"github.com/pklnx/archivum/internal/store/storetest"
+	"github.com/pklnx/archivum/internal/testwait"
 )
 
 // The test world of the offline feed (#245, part 1): an archive, its
@@ -241,7 +242,7 @@ func (w *offlineWorld) reindex(k store.MessageKey) error {
 func (w *offlineWorld) settled() {
 	w.t.Helper()
 	xid := w.str(`SELECT pg_current_xact_id()`)
-	waitForRow(w.t, w.c, make(chan error), "the open transactions of the server to end",
+	waitForRowWithin(w.t, w.c, testwait.ServerLimit(w.t), make(chan error), "the open transactions of the server to end",
 		`SELECT count(*) FROM (SELECT 1) x WHERE pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8`, xid)
 }
 

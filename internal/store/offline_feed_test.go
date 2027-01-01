@@ -16,6 +16,7 @@ import (
 
 	"github.com/pklnx/archivum/internal/store"
 	"github.com/pklnx/archivum/internal/store/storetest"
+	"github.com/pklnx/archivum/internal/testwait"
 )
 
 // The cursor of the offline feed (#245, part 1): late commits, pages, the
@@ -108,7 +109,7 @@ func TestOfflineLateCommit(t *testing.T) {
 		w.must(loc.Commit(w.ctx))
 		// Other tests' transactions may hold the location back: wait for
 		// it, up to the open text.
-		waitForRow(t, w.c, make(chan error), "the location below the oldest open transaction", `SELECT count(*) FROM offline_changes c
+		waitForRowWithin(t, w.c, testwait.ServerLimit(t), make(chan error), "the location below the oldest open transaction", `SELECT count(*) FROM offline_changes c
 			JOIN message_locations l ON l.id = c.location_id WHERE l.uid = 903 AND c.xid < pg_snapshot_xmin(pg_current_snapshot())`)
 		p, err := w.feed.Changes(w.ctx, c.user, c.device, c.cursor)
 		w.must(err)

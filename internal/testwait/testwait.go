@@ -39,13 +39,34 @@ func (s *Signal) Notify() {
 const (
 	// noDeadline bounds the wait of a test that has no deadline.
 	noDeadline = 30 * time.Second
-	// maxWait bounds every wait, so a stuck wait fails within a minute
-	// instead of shortly before the whole run's deadline.
+	// maxWait bounds a normal wait (Limit), so a stuck wait fails within a
+	// minute instead of shortly before the whole run's deadline.
 	maxWait = 60 * time.Second
+	// maxServerWait bounds a wait on open transactions of the whole
+	// PostgreSQL server (ServerLimit). Packages share one server; lock-wait
+	// transactions are bounded by Limit (60s), and the remaining single
+	// bulk-seed or migration transactions are well under 10m.
+	maxServerWait = 10 * time.Minute
 	// margin is how long before the test's deadline Until gives up, so its
 	// message is reported instead of the timeout's panic.
 	margin = 5 * time.Second
 )
+
+func limit(tb testing.TB, withoutDeadline, maxDuration time.Duration) time.Duration {
+	d, ok := tb.(interface{ Deadline() (time.Time, bool) })
+	if !ok {
+		return withoutDeadline
+	}
+	deadline, ok := d.Deadline()
+	if !ok {
+		return withoutDeadline
+	}
+	left := time.Until(deadline)
+	if left-margin < left/2 {
+		return min(left/2, maxDuration)
+	}
+	return min(left-margin, maxDuration)
+}
 
 // Limit is how long Until waits at most: until shortly before the test's
 // deadline but no longer than a minute, or noDeadline without a deadline.
@@ -53,19 +74,16 @@ const (
 // condition holds. A test that has to poll (a state nobody signals) bounds
 // its poll with it too.
 func Limit(tb testing.TB) time.Duration {
-	d, ok := tb.(interface{ Deadline() (time.Time, bool) })
-	if !ok {
-		return noDeadline
-	}
-	deadline, ok := d.Deadline()
-	if !ok {
-		return noDeadline
-	}
-	left := time.Until(deadline)
-	if left-margin < left/2 {
-		return min(left/2, maxWait)
-	}
-	return min(left-margin, maxWait)
+	return limit(tb, noDeadline, maxWait)
+}
+
+// ServerLimit is like Limit for waits on open transactions of the whole
+// PostgreSQL server (such as pg_snapshot_xmin advancing): it returns
+// maxServerWait without a deadline, and otherwise until shortly before the
+// test's deadline, capped at maxServerWait so a stuck wait never eats a
+// longer package timeout.
+func ServerLimit(tb testing.TB) time.Duration {
+	return limit(tb, maxServerWait, maxServerWait)
 }
 
 // Until returns once cond holds. It checks cond, and again after each
