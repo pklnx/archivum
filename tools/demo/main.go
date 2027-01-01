@@ -1542,18 +1542,20 @@ type datedMessage struct {
 	at time.Time
 }
 
-// datedMessages have their own internal date: twelve-year-old mail in the
-// folder the retention test in web/e2e deletes from, and the spare login's mail.
+// datedMessages have their own internal date: 2014 mail in the folder the
+// retention test in web/e2e deletes from, and the spare login's mail.
 func datedMessages(now time.Time) []datedMessage {
 	alex := "Alex Morgan <alex@example.com>"
 	var out []datedMessage
-	for i, m := range []struct{ from, subject, body string }{
-		{"Tax Office <office@tax.example>", "Tax assessment 2013", "Your tax assessment for 2013 is enclosed."},
-		{"City Utilities <billing@utilities.example>", "Annual statement 2013", "Your annual statement for 2013."},
-		{"Court Registry <registry@court.example>", "Case 4711: hearing date", "The hearing in case 4711 is set for May 12."},
+	for _, m := range []struct {
+		from, subject, body string
+		date                time.Time
+	}{
+		{"Tax Office <office@tax.example>", "Tax assessment 2013", "Your tax assessment for 2013 is enclosed.", time.Date(2014, time.September, 15, 12, 0, 0, 0, time.UTC)},
+		{"City Utilities <billing@utilities.example>", "Annual statement 2013", "Your annual statement for 2013.", time.Date(2014, time.July, 15, 12, 0, 0, 0, time.UTC)},
+		{"Court Registry <registry@court.example>", "Case 4711: hearing date", "The hearing in case 4711 is set for May 12.", time.Date(2014, time.April, 15, 12, 0, 0, 0, time.UTC)},
 	} {
-		date := now.AddDate(-12, 0, -30*i)
-		out = append(out, datedMessage{message{"personal", "Archive/2014", plain(m.from, alex, m.subject, date, m.body)}, date})
+		out = append(out, datedMessage{message{"personal", "Archive/2014", plain(m.from, alex, m.subject, m.date, m.body)}, m.date})
 	}
 	robin := "robin@example.net"
 	for _, m := range []struct {
