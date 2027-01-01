@@ -728,8 +728,7 @@ function deviceRequest(name, verifier = randomBytes(32).toString("base64url")) {
   // A deletion run's page, with the typed-count confirmation of Delete
   // open; nothing is confirmed. Last, so its rule and run are on no other
   // shot (the log, the message view). A ten-year rule for personal /
-  // Archive/2014, whose mail is twelve years old, gives the run its
-  // candidates.
+  // Archive/2014, whose mail is from 2014, gives the run its candidates.
   const p = await page("light", { width: 1280, height: 900 });
   const api = async (method, path, data) => {
     const res = await p.request.fetch(base + path, { method, data, headers: { Origin: base, "Content-Type": "application/json" } });

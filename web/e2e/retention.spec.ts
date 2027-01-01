@@ -9,7 +9,7 @@ const overlap = (a: Box, b: Box) => a.x < b.x + b.width && b.x < a.x + a.width &
 
 const noSideScroll = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
 
-// The demo's personal / Archive/2014 holds three twelve-year-old messages.
+// The demo's personal / Archive/2014 holds three messages from 2014.
 // No other test uses that folder, so deleting from it changes nothing else.
 // Each tab is a table; rules and holds are added on pages of their own, and
 // a run is reviewed and confirmed on its page (#285 part 3).
@@ -48,13 +48,9 @@ test("retention rule, legal hold, deletion run confirmed by count", async ({ pag
   await main.getByLabel("Reason").fill("Case 4711");
   await main.getByRole("combobox", { name: "Account", exact: true }).selectOption({ label: "demo / personal" });
   // The filter finds the court mail, but does not limit what the hold
-  // keeps; the period does. It ends between that mail (60 days before the
-  // newest in the folder) and the two others (30 days before it, and it).
-  const end = new Date();
-  end.setFullYear(end.getFullYear() - 12);
-  end.setDate(end.getDate() - 45);
-  const before = end.toISOString().slice(0, 10);
-  await main.getByLabel("Search filter").fill(`from:registry@court.example before:${before}`);
+  // keeps; the period does. It ends between that mail (2014-04-15) and the
+  // two others (2014-07-15 and 2014-09-15).
+  await main.getByLabel("Search filter").fill("from:registry@court.example before:2014-06-01");
   await main.getByRole("button", { name: "Add hold" }).click();
   await expect(main.getByText("Hold added; search found 1 message(s). The hold keeps all mail in its scope, not only these.")).toBeVisible();
   await expect(main.getByRole("tab", { name: "Legal holds" })).toHaveAttribute("aria-selected", "true");
