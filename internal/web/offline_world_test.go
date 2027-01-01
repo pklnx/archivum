@@ -131,7 +131,7 @@ func (w *offlineWorld) journal(owner *store.User, name string) *store.Account {
 // before the oldest open one, and other tests share the server.
 func (w *offlineWorld) settled() {
 	w.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(w.t))
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.ServerLimit(w.t))
 	defer cancel()
 	var xid string
 	w.must(w.c.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&xid))

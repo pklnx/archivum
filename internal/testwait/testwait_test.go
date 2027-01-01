@@ -96,3 +96,21 @@ func TestLimit(t *testing.T) {
 		t.Errorf("4 s left: %v, want 2 s", got)
 	}
 }
+
+func TestServerLimit(t *testing.T) {
+	near := func(got, want time.Duration) bool { return got <= want && got > want-time.Second }
+	if got := ServerLimit(&fakeTB{TB: t}); got != maxServerWait {
+		t.Errorf("no deadline: %v, want %v", got, maxServerWait)
+	}
+	if got := ServerLimit(&fakeTB{TB: t, deadline: time.Now().Add(2 * time.Minute)}); !near(got, 2*time.Minute-margin) {
+		t.Errorf("2 m left: %v, want %v", got, 2*time.Minute-margin)
+	}
+	// Far from the deadline: maxServerWait at most.
+	if got := ServerLimit(&fakeTB{TB: t, deadline: time.Now().Add(time.Hour)}); got != maxServerWait {
+		t.Errorf("an hour left: %v, want %v", got, maxServerWait)
+	}
+	// Close to the deadline: half of what is left.
+	if got := ServerLimit(&fakeTB{TB: t, deadline: time.Now().Add(4 * time.Second)}); !near(got, 2*time.Second) {
+		t.Errorf("4 s left: %v, want 2 s", got)
+	}
+}

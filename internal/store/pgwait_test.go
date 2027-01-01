@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -16,7 +17,14 @@ import (
 // first: what the test waits for ended without reaching that state.
 func waitForRow(t *testing.T, conn *pgx.Conn, done <-chan error, what, query string, args ...any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
+	waitForRowWithin(t, conn, testwait.Limit(t), done, what, query, args...)
+}
+
+// waitForRowWithin is waitForRow with an explicit wait limit, for callers
+// that wait on open transactions of the whole server.
+func waitForRowWithin(t *testing.T, conn *pgx.Conn, limit time.Duration, done <-chan error, what, query string, args ...any) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	for {
 		var n int

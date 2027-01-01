@@ -19,7 +19,7 @@ func TestHousekeepingPrunesOfflineChanges(t *testing.T) {
 	f := newOAuthFlowFixture(t)
 	f.exec(`INSERT INTO offline_changes (kind, account_id, location_id, at)
 		VALUES (1, 1, 1, now() - interval '71 days'), (1, 1, 2, now() - interval '69 days')`)
-	ctx, cancel := context.WithTimeout(f.ctx, testwait.Limit(t))
+	ctx, cancel := context.WithTimeout(f.ctx, testwait.ServerLimit(t))
 	defer cancel()
 	conn, err := pgx.Connect(ctx, f.dbURL)
 	if err != nil {
